@@ -1,0 +1,4090 @@
+Berikut adalah rancangan arsitektur, skema database PostgreSQL, dan alur kerja sistem untuk Aplikasi Mobile Warga RT Anda. Karena keempat modul utama akan dibangun sekaligus dengan akses melalui aplikasi mobile (Android/iOS), arsitektur paling ideal adalah memisahkan Backend API (Laravel) dengan Aplikasi Mobile (Flutter) yang terhubung ke database PostgreSQL.
+1. Rekomendasi Arsitektur Sistem
+Komponen	Teknologi	Peran dalam Sistem
+Aplikasi Mobile	Flutter (Android & iOS)	Satu basis kode untuk dua peran (role): tampilan khusus Warga dan tampilan khusus Pengurus RT (verifikasi surat & catat kas).
+Backend & API	Laravel (REST API + Sanctum)	Mengelola logika bisnis, autentikasi login warga, generator PDF surat pengantar otomatis, dan notifikasi.
+Database	PostgreSQL	Menyimpan relasi data KK, anggota keluarga, log transaksi iuran, hingga status pengajuan surat.
+
+2. Skema Database PostgreSQL (CREATE TABLE)
+Skema ini dirancang agar data Kartu Keluarga terhubung langsung dengan tagihan iuran bulanan dan riwayat pengajuan surat masing-masing warga.
+sql
+-- 1. Tabel Kartu Keluarga (KK)
+CREATE TABLE kartu_keluarga (
+    id SERIAL PRIMARY KEY,
+    no_kk VARCHAR(16) UNIQUE NOT NULL,
+    kepala_keluarga VARCHAR(100) NOT NULL,
+    alamat_rumah TEXT NOT NULL,
+    blok_nomor VARCHAR(20),
+    status_hunian VARCHAR(20) CHECK (status_hunian IN ('Tetap', 'Kontrak', 'Kos')) DEFAULT 'Tetap',
+    status_aktif BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 2. Tabel Warga & Akun Pengguna
+CREATE TABLE warga (
+    id SERIAL PRIMARY KEY,
+    kk_id INT REFERENCES kartu_keluarga(id) ON DELETE CASCADE,
+    nik VARCHAR(16) UNIQUE NOT NULL,
+    nama_lengkap VARCHAR(100) NOT NULL,
+    jenis_kelamin CHAR(1) CHECK (jenis_kelamin IN ('L', 'P')),
+    tanggal_lahir DATE NOT NULL,
+    hubungan_keluarga VARCHAR(30) NOT NULL, -- Kepala Keluarga, Istri, Anak, dll
+    no_hp VARCHAR(15) UNIQUE,
+    password VARCHAR(255), -- Diisi jika warga memiliki akses login aplikasi
+    role VARCHAR(20) CHECK (role IN ('warga', 'pengurus', 'ketua_rt')) DEFAULT 'warga',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 3. Tabel Surat Pengantar Online
+CREATE TABLE surat_pengantar (
+    id SERIAL PRIMARY KEY,
+    nomor_surat VARCHAR(50) UNIQUE, -- Diisi otomatis saat disetujui Ketua RT
+    warga_id INT REFERENCES warga(id) ON DELETE CASCADE,
+    jenis_surat VARCHAR(50) NOT NULL, -- KTP, KK, Domisili, SKTM, Usaha, Kematian
+    keperluan TEXT NOT NULL,
+    lampiran_url TEXT, -- Foto KTP/KK pendukung
+    status VARCHAR(20) CHECK (status IN ('Menunggu', 'Disetujui', 'Ditolak')) DEFAULT 'Menunggu',
+    catatan_rt TEXT,
+    file_pdf_url TEXT, -- Link file PDF bertanda tangan QR Code
+    tanggal_pengajuan TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    tanggal_disetujui TIMESTAMP
+);
+
+-- 4. Tabel Kategori & Transaksi Kas RT
+CREATE TABLE kas_rt (
+    id SERIAL PRIMARY KEY,
+    jenis_transaksi VARCHAR(10) CHECK (jenis_transaksi IN ('Masuk', 'Keluar')) NOT NULL,
+    kategori VARCHAR(50) NOT NULL, -- Iuran Bulanan, Sumbangan, Kebersihan, Perbaikan Fasum
+    nominal NUMERIC(12, 2) NOT NULL,
+    keterangan TEXT NOT NULL,
+    bukti_foto_url TEXT,
+    dicatat_oleh INT REFERENCES warga(id),
+    tanggal_transaksi DATE NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 5. Tabel Tagihan Iuran Bulanan per KK
+CREATE TABLE iuran_warga (
+    id SERIAL PRIMARY KEY,
+    kk_id INT REFERENCES kartu_keluarga(id) ON DELETE CASCADE,
+    bulan INT CHECK (bulan BETWEEN 1 AND 12) NOT NULL,
+    tahun INT NOT NULL,
+    nominal NUMERIC(12, 2) NOT NULL,
+    status_bayar VARCHAR(20) CHECK (status_bayar IN ('Belum Bayar', 'Menunggu Verifikasi', 'Lunas')) DEFAULT 'Belum Bayar',
+    bukti_transfer_url TEXT,
+    kas_id INT REFERENCES kas_rt(id), -- Terhubung otomatis ke Kas Masuk saat lunas
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (kk_id, bulan, tahun)
+);
+
+-- 6. Tabel Pengumuman & Aduan Warga
+CREATE TABLE pengumuman (
+    id SERIAL PRIMARY KEY,
+    judul VARCHAR(150) NOT NULL,
+    isi TEXT NOT NULL,
+    kategori VARCHAR(30) CHECK (kategori IN ('Info Umum', 'Kerja Bakti', 'Rapat RT', 'Darurat')) DEFAULT 'Info Umum',
+    gambar_url TEXT,
+    dibuat_oleh INT REFERENCES warga(id),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE aduan_warga (
+    id SERIAL PRIMARY KEY,
+    warga_id INT REFERENCES warga(id) ON DELETE CASCADE,
+    judul VARCHAR(150) NOT NULL,
+    deskripsi TEXT NOT NULL,
+    foto_bukti_url TEXT,
+    status VARCHAR(20) CHECK (status IN ('Baru', 'Diproses', 'Selesai')) DEFAULT 'Baru',
+    tanggapan_rt TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+Gunakan kode dengan hati-hati.
+
+3. Alur Fitur Utama di Aplikasi Mobile
+Otomatisasi Surat Pengantar (Tanpa Tatap Muka):
+Warga memilih jenis surat dan mengisi keperluan di aplikasi.
+Pengurus/Ketua RT menerima notifikasi, memeriksa data warga yang sudah tersimpan di database, lalu menekan tombol Setujui.
+Sistem Laravel otomatis men-generate file PDF Surat Pengantar lengkap dengan nomor surat urut dan QR Code validasi tanda tangan digital agar warga bisa langsung mencetaknya sendiri.
+Sinkronisasi Iuran & Transparansi Kas:
+Setiap tanggal 1, sistem membuat tagihan iuran bulanan untuk setiap KK yang berstatus aktif.
+Warga bisa membayar tunai ke bendahara atau mengunggah bukti transfer QRIS/rekening RT di aplikasi.
+Saat bendahara menekan Konfirmasi Lunas, nominal otomatis masuk ke tabel kas_rt sehingga seluruh warga dapat memantau saldo kas secara real-time.
+
+Langkah Pengembangan Selanjutnya
+Kita bisa langsung mulai menuliskan kode programnya secara bertahap. Bagian mana yang ingin Anda kerjakan terlebih dahulu?
+Beri tahu saya bagian mana yang ingin Anda bangun kodenya terlebih dahulu:
+Backend Laravel: Membuat file Migration, Model, dan Controller REST API untuk keempat modul di atas.
+Generator Surat PDF: Membuat template HTML/CSS surat pengantar RT lengkap dengan tanda tangan QR Code di Laravel.
+Frontend Mobile (Flutter): Membuat struktur proyek, halaman Login, Dashboard Warga, dan menu Pengajuan Surat.
+
+Berikut adalah kode lengkap Backend Laravel (Migration PostgreSQL, Model Eloquent, dan Controller REST API) untuk keempat modul aplikasi warga RT Anda. Struktur ini dirancang agar siap terhubung dengan aplikasi mobile Flutter menggunakan autentikasi token (Laravel Sanctum).
+
+1. File Migration Database (PostgreSQL)
+Buat file migration melalui terminal dengan perintah php artisan make:migration create_rt_tables, lalu ganti isinya dengan skema berikut:
+php
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        // 1. Kartu Keluarga
+        Schema::create('kartu_keluarga', function (Blueprint $table) {
+            $table->id();
+            $table->string('no_kk', 16)->unique();
+            $table->string('kepala_keluarga', 100);
+            $table->text('alamat_rumah');
+            $table->string('blok_nomor', 20)->nullable();
+            $table->enum('status_hunian', ['Tetap', 'Kontrak', 'Kos'])->default('Tetap');
+            $table->boolean('status_aktif')->default(true);
+            $table->timestamps();
+        });
+
+        // 2. Warga (Sekaligus Tabel Autentikasi)
+        Schema::create('warga', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('kk_id')->constrained('kartu_keluarga')->onDelete('cascade');
+            $table->string('nik', 16)->unique();
+            $table->string('nama_lengkap', 100);
+            $table->enum('jenis_kelamin', ['L', 'P']);
+            $table->date('tanggal_lahir');
+            $table->string('hubungan_keluarga', 30);
+            $table->string('no_hp', 15)->unique()->nullable();
+            $table->string('password')->nullable();
+            $table->enum('role', ['warga', 'pengurus', 'ketua_rt'])->default('warga');
+            $table->timestamps();
+        });
+
+        // 3. Surat Pengantar Online
+        Schema::create('surat_pengantar', function (Blueprint $table) {
+            $table->id();
+            $table->string('nomor_surat', 50)->unique()->nullable();
+            $table->foreignId('warga_id')->constrained('warga')->onDelete('cascade');
+            $table->string('jenis_surat', 50);
+            $table->text('keperluan');
+            $table->text('lampiran_url')->nullable();
+            $table->enum('status', ['Menunggu', 'Disetujui', 'Ditolak'])->default('Menunggu');
+            $table->text('catatan_rt')->nullable();
+            $table->text('file_pdf_url')->nullable();
+            $table->timestamp('tanggal_disetujui')->nullable();
+            $table->timestamps();
+        });
+
+        // 4. Kas RT (Pemasukan & Pengeluaran)
+        Schema::create('kas_rt', function (Blueprint $table) {
+            $table->id();
+            $table->enum('jenis_transaksi', ['Masuk', 'Keluar']);
+            $table->string('kategori', 50);
+            $table->decimal('nominal', 12, 2);
+            $table->text('keterangan');
+            $table->text('bukti_foto_url')->nullable();
+            $table->foreignId('dicatat_oleh')->nullable()->constrained('warga')->nullOnDelete();
+            $table->date('tanggal_transaksi');
+            $table->timestamps();
+        });
+
+        // 5. Tagihan Iuran Bulanan per KK
+        Schema::create('iuran_warga', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('kk_id')->constrained('kartu_keluarga')->onDelete('cascade');
+            $table->integer('bulan');
+            $table->integer('tahun');
+            $table->decimal('nominal', 12, 2);
+            $table->enum('status_bayar', ['Belum Bayar', 'Menunggu Verifikasi', 'Lunas'])->default('Belum Bayar');
+            $table->text('bukti_transfer_url')->nullable();
+            $table->foreignId('kas_id')->nullable()->constrained('kas_rt')->nullOnDelete();
+            $table->timestamps();
+
+            $table->unique(['kk_id', 'bulan', 'tahun']);
+        });
+
+        // 6. Pengumuman RT
+        Schema::create('pengumuman', function (Blueprint $table) {
+            $table->id();
+            $table->string('judul', 150);
+            $table->text('isi');
+            $table->enum('kategori', ['Info Umum', 'Kerja Bakti', 'Rapat RT', 'Darurat'])->default('Info Umum');
+            $table->text('gambar_url')->nullable();
+            $table->foreignId('dibuat_oleh')->nullable()->constrained('warga')->nullOnDelete();
+            $table->timestamps();
+        });
+
+        // 7. Aduan Warga
+        Schema::create('aduan_warga', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('warga_id')->constrained('warga')->onDelete('cascade');
+            $table->string('judul', 150);
+            $table->text('deskripsi');
+            $table->text('foto_bukti_url')->nullable();
+            $table->enum('status', ['Baru', 'Diproses', 'Selesai'])->default('Baru');
+            $table->text('tanggapan_rt')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('aduan_warga');
+        Schema::dropIfExists('pengumuman');
+        Schema::dropIfExists('iuran_warga');
+        Schema::dropIfExists('kas_rt');
+        Schema::dropIfExists('surat_pengantar');
+        Schema::dropIfExists('warga');
+        Schema::dropIfExists('kartu_keluarga');
+    }
+};
+Gunakan kode dengan hati-hati.
+
+2. Model Eloquent & Relasi
+Buat model di folder app/Models/ berikut agar relasi antar tabel dapat dipanggil dengan mudah dari API:
+app/Models/KartuKeluarga.php
+php
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class KartuKeluarga extends Model
+{
+    protected $table = 'kartu_keluarga';
+    protected $guarded = ['id'];
+
+    public function anggota()
+    {
+        return $this->hasMany(Warga::class, 'kk_id');
+    }
+
+    public function iuran()
+    {
+        return $this->hasMany(IuranWarga::class, 'kk_id');
+    }
+}
+Gunakan kode dengan hati-hati.
+app/Models/Warga.php (Menggunakan Laravel Sanctum)
+php
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Laravel\Sanctum\HasApiTokens;
+
+class Warga extends Authenticatable
+{
+    use HasApiTokens;
+
+    protected $table = 'warga';
+    protected $guarded = ['id'];
+    protected $hidden = ['password'];
+
+    public function kartuKeluarga()
+    {
+        return $this->belongsTo(KartuKeluarga::class, 'kk_id');
+    }
+
+    public function suratPengantar()
+    {
+        return $this->hasMany(SuratPengantar::class, 'warga_id');
+    }
+}
+Gunakan kode dengan hati-hati.
+(Untuk model SuratPengantar, KasRt, IuranWarga, Pengumuman, dan AduanWarga, gunakan pola protected $table = '...'; dan protected $guarded = ['id']; serta relasi belongsTo(Warga::class, 'warga_id').)
+
+3. Controller REST API Utama
+A. Autentikasi Mobile (app/Http/Controllers/Api/AuthController.php)
+Warga masuk ke aplikasi mobile menggunakan NIK atau Nomor HP dan password.
+php
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\Warga;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+
+class AuthController extends Controller
+{
+    public function login(Request $request)
+    {
+        $request->validate([
+            'login' => 'required|string', // Bisa NIK atau No HP
+            'password' => 'required|string',
+        ]);
+
+        $warga = Warga::with('kartuKeluarga')
+            ->where('nik', $request->login)
+            ->orWhere('no_hp', $request->login)
+            ->first();
+
+        if (!$warga || !Hash::check($request->password, $warga->password)) {
+            return response()->json(['message' => 'NIK/No. HP atau password salah'], 401);
+        }
+
+        $token = $warga->createToken('mobile-rt-app')->plainTextToken;
+
+        return response()->json([
+            'message' => 'Login berhasil',
+            'token' => $token,
+            'user' => $warga
+        ]);
+    }
+}
+Gunakan kode dengan hati-hati.
+B. Modul Surat Pengantar (app/Http/Controllers/Api/SuratController.php)
+Menangani pengajuan dari warga serta persetujuan otomatis oleh Ketua RT dengan penomoran surat dinamis.
+php
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\SuratPengantar;
+use Illuminate\Http\Request;
+
+class SuratController extends Controller
+{
+    // Daftar surat (Warga lihat miliknya, RT lihat semua)
+    public function index(Request $request)
+    {
+        $user = $request->user();
+        $query = SuratPengantar::with('warga.kartuKeluarga')->latest();
+
+        if ($user->role === 'warga') {
+            $query->where('warga_id', $user->id);
+        }
+
+        return response()->json(['data' => $query->get()]);
+    }
+
+    // Warga mengajukan surat baru
+    public function store(Request $request)
+    {
+        $validated = $request->validate([
+            'jenis_surat' => 'required|string',
+            'keperluan' => 'required|string',
+            'lampiran' => 'nullable|image|max:2048'
+        ]);
+
+        $lampiranUrl = $request->hasFile('lampiran') 
+            ? $request->file('lampiran')->store('lampiran_surat', 'public') 
+            : null;
+
+        $surat = SuratPengantar::create([
+            'warga_id' => $request->user()->id,
+            'jenis_surat' => $validated['jenis_surat'],
+            'keperluan' => $validated['keperluan'],
+            'lampiran_url' => $lampiranUrl,
+            'status' => 'Menunggu'
+        ]);
+
+        return response()->json(['message' => 'Pengajuan surat terkirim', 'data' => $surat], 201);
+    }
+
+    // Ketua RT menyetujui / menolak surat
+    public function verifikasi(Request $request, $id)
+    {
+        $surat = SuratPengantar::findOrFail($id);
+        
+        $request->validate([
+            'status' => 'required|in:Disetujui,Ditolak',
+            'catatan_rt' => 'nullable|string'
+        ]);
+
+        if ($request->status === 'Disetujui') {
+            $urutan = SuratPengantar::whereYear('tanggal_disetujui', now()->year)->count() + 1;
+            $nomorSurat = sprintf("%03d/SP-RT/%s/%s", $urutan, now()->format('m'), now()->year);
+            
+            $surat->nomor_surat = $nomorSurat;
+            $surat->tanggal_disetujui = now();
+            // Pemanggilan generator PDF & QR Code disisipkan di sini
+        }
+
+        $surat->status = $request->status;
+        $surat->catatan_rt = $request->catatan_rt;
+        $surat->save();
+
+        return response()->json(['message' => 'Status surat diperbarui', 'data' => $surat]);
+    }
+}
+Gunakan kode dengan hati-hati.
+C. Modul Keuangan & Verifikasi Iuran (app/Http/Controllers/Api/KeuanganController.php)
+Menggunakan DB::transaction agar saat pembayaran iuran disetujui bendahara, nominal langsung tercatat otomatis ke saldo kas masuk RT.
+php
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\IuranWarga;
+use App\Models\KasRt;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class KeuanganController extends Controller
+{
+    // Ringkasan saldo & mutasi kas terbuka untuk semua warga
+    public function laporanKas()
+    {
+        $totalMasuk = KasRt::where('jenis_transaksi', 'Masuk')->sum('nominal');
+        $totalKeluar = KasRt::where('jenis_transaksi', 'Keluar')->sum('nominal');
+        $mutasi = KasRt::with('pencatat:id,nama_lengkap')->latest('tanggal_transaksi')->get();
+
+        return response()->json([
+            'saldo_akhir' => $totalMasuk - $totalKeluar,
+            'total_masuk' => $totalMasuk,
+            'total_keluar' => $totalKeluar,
+            'mutasi' => $mutasi
+        ]);
+    }
+
+    // Warga unggah bukti bayar iuran bulanan
+    public function bayarIuran(Request $request, $id)
+    {
+        $iuran = IuranWarga::findOrFail($id);
+        $request->validate(['bukti_transfer' => 'required|image|max:2048']);
+
+        $path = $request->file('bukti_transfer')->store('bukti_iuran', 'public');
+
+        $iuran->update([
+            'status_bayar' => 'Menunggu Verifikasi',
+            'bukti_transfer_url' => $path
+        ]);
+
+        return response()->json(['message' => 'Bukti transfer berhasil diunggah', 'data' => $iuran]);
+    }
+
+    // Bendahara/RT verifikasi lunas -> Otomatis masuk Kas RT
+    public function konfirmasiLunas(Request $request, $id)
+    {
+        return DB::transaction(function () use ($request, $id) {
+            $iuran = IuranWarga::with('kartuKeluarga')->findOrFail($id);
+
+            if ($iuran->status_bayar === 'Lunas') {
+                return response()->json(['message' => 'Iuran ini sudah berstatus Lunas'], 400);
+            }
+
+            $kas = KasRt::create([
+                'jenis_transaksi' => 'Masuk',
+                'kategori' => 'Iuran Bulanan',
+                'nominal' => $iuran->nominal,
+                'keterangan' => "Iuran Bulan {$iuran->bulan}/{$iuran->tahun} - KK {$iuran->kartuKeluarga->kepala_keluarga}",
+                'dicatat_oleh' => $request->user()->id,
+                'tanggal_transaksi' => now()->toDateString(),
+            ]);
+
+            $iuran->update([
+                'status_bayar' => 'Lunas',
+                'kas_id' => $kas->id
+            ]);
+
+            return response()->json(['message' => 'Pembayaran disetujui dan masuk Kas RT', 'data' => $iuran]);
+        });
+    }
+}
+Gunakan kode dengan hati-hati.
+D. Modul Pengumuman & Aduan (app/Http/Controllers/Api/InfoAduanController.php)
+php
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\AduanWarga;
+use App\Models\Pengumuman;
+use Illuminate\Http\Request;
+
+class InfoAduanController extends Controller
+{
+    public function listPengumuman()
+    {
+        return response()->json(['data' => Pengumuman::latest()->get()]);
+    }
+
+    public function storePengumuman(Request $request)
+    {
+        $validated = $request->validate([
+            'judul' => 'required|string|max:150',
+            'isi' => 'required|string',
+            'kategori' => 'required|in:Info Umum,Kerja Bakti,Rapat RT,Darurat'
+        ]);
+
+        $validated['dibuat_oleh'] = $request->user()->id;
+        $data = Pengumuman::create($validated);
+
+        return response()->json(['message' => 'Pengumuman diterbitkan', 'data' => $data], 201);
+    }
+
+    public function storeAduan(Request $request)
+    {
+        $validated = $request->validate([
+            'judul' => 'required|string|max:150',
+            'deskripsi' => 'required|string',
+            'foto_bukti' => 'nullable|image|max:2048'
+        ]);
+
+        $fotoUrl = $request->hasFile('foto_bukti') 
+            ? $request->file('foto_bukti')->store('aduan_warga', 'public') 
+            : null;
+
+        $aduan = AduanWarga::create([
+            'warga_id' => $request->user()->id,
+            'judul' => $validated['judul'],
+            'deskripsi' => $validated['deskripsi'],
+            'foto_bukti_url' => $fotoUrl
+        ]);
+
+        return response()->json(['message' => 'Aduan warga berhasil dikirim', 'data' => $aduan], 201);
+    }
+}
+Gunakan kode dengan hati-hati.
+
+4. Routing API (routes/api.php)
+php
+<?php
+
+use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\Api\AuthController;
+use App\Http\Controllers\Api\SuratController;
+use App\Http\Controllers\Api\KeuanganController;
+use App\Http\Controllers\Api\InfoAduanController;
+
+Route::post('/login', [AuthController::class, 'login']);
+
+Route::middleware('auth:sanctum')->group(function () {
+    // Surat Pengantar
+    Route::get('/surat', [SuratController::class, 'index']);
+    Route::post('/surat', [SuratController::class, 'store']);
+    Route::put('/surat/{id}/verifikasi', [SuratController::class, 'verifikasi']);
+
+    // Keuangan & Iuran
+    Route::get('/kas', [KeuanganController::class, 'laporanKas']);
+    Route::post('/iuran/{id}/bayar', [KeuanganController::class, 'bayarIuran']);
+    Route::put('/iuran/{id}/konfirmasi', [KeuanganController::class, 'konfirmasiLunas']);
+
+    // Pengumuman & Aduan
+    Route::get('/pengumuman', [InfoAduanController::class, 'listPengumuman']);
+    Route::post('/pengumuman', [InfoAduanController::class, 'storePengumuman']);
+    Route::post('/aduan', [InfoAduanController::class, 'storeAduan']);
+});
+Gunakan kode dengan hati-hati.
+
+Langkah Pengembangan Selanjutnya
+Beri tahu saya bagian mana yang ingin Anda lanjutkan sekarang:
+Generator Surat PDF + QR Code: Menambahkan library barryvdh/laravel-dompdf dan simplesoftwareio/simple-qrcode beserta template surat pengantar resmi RT agar otomatis ter-generate saat tombol Setujui ditekan.
+Controller CRUD Data Warga & KK + Seeder: Membuat endpoint tambah/edit anggota keluarga serta perintah scheduler otomatis pembuatan tagihan iuran setiap tanggal 1.
+Frontend Mobile (Flutter): Membuat proyek Flutter yang langsung terhubung ke endpoint API Laravel di atas.
+Berikut adalah implementasi lengkap Generator Surat Pengantar PDF otomatis dengan Tanda Tangan QR Code menggunakan barryvdh/laravel-dompdf dan simplesoftwareio/simple-qrcode. Saat Ketua RT menekan tombol Setujui di aplikasi mobile, sistem Laravel akan langsung menghasilkan file PDF resmi beserta QR Code validasi keaslian surat.
+
+1. Instalasi Package di Laravel
+Jalankan perintah berikut di terminal proyek Laravel Anda:
+bash
+composer require barryvdh/laravel-dompdf simplesoftwareio/simple-qrcode
+Gunakan kode dengan hati-hati.
+Pastikan juga symbolic link storage sudah aktif agar file PDF yang disimpan dapat diakses oleh aplikasi mobile:
+bash
+php artisan storage:link
+Gunakan kode dengan hati-hati.
+
+2. Template Blade Surat Pengantar (resources/views/pdf/surat_pengantar.blade.php)
+Buat folder pdf di dalam resources/views/, lalu buat file surat_pengantar.blade.php. Template ini menggunakan gaya tata naskah dinas resmi lengkap dengan Kop RT dan QR Code validasi.
+html
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <title>Surat Pengantar RT - {{ $surat->nomor_surat }}</title>
+    <style>
+        body {
+            font-family: 'Times New Roman', Times, serif;
+            font-size: 12pt;
+            line-height: 1.5;
+            margin: 30px 40px;
+            color: #000;
+        }
+        .kop-surat {
+            text-align: center;
+            border-bottom: 3px double #000;
+            padding-bottom: 10px;
+            margin-bottom: 20px;
+        }
+        .kop-surat h3, .kop-surat h2, .kop-surat p {
+            margin: 0;
+        }
+        .kop-surat h3 { font-size: 14pt; text-transform: uppercase; }
+        .kop-surat h2 { font-size: 16pt; text-transform: uppercase; }
+        .kop-surat p { font-size: 10pt; font-style: italic; }
+        
+        .judul-surat {
+            text-align: center;
+            margin-bottom: 20px;
+        }
+        .judul-surat h4 {
+            margin: 0;
+            text-decoration: underline;
+            font-size: 13pt;
+            text-transform: uppercase;
+        }
+        .judul-surat p {
+            margin: 2px 0 0 0;
+            font-size: 11pt;
+        }
+
+        .tabel-data {
+            width: 100%;
+            margin: 15px 0 15px 25px;
+            border-collapse: collapse;
+        }
+        .tabel-data td {
+            padding: 4px 5px;
+            vertical-align: top;
+        }
+        .tabel-data td.label { width: 170px; }
+        .tabel-data td.colon { width: 15px; }
+
+        .ttd-container {
+            width: 100%;
+            margin-top: 40px;
+        }
+        .ttd-box {
+            width: 45%;
+            float: right;
+            text-align: center;
+        }
+        .qr-code {
+            margin: 10px 0;
+        }
+        .clear { clear: both; }
+        .catatan-qr {
+            margin-top: 50px;
+            font-size: 9pt;
+            color: #555;
+            border-top: 1px dashed #ccc;
+            padding-top: 8px;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- KOP SURAT RT -->
+    <div class="kop-surat">
+        <h3>RUKUN TETANGGA 001 / RUKUN WARGA 005</h3>
+        <h2>KELURAHAN SINGOTRUNAN - KECAMATAN BANYUWANGI</h2>
+        <p>Sekretariat: Jl. Lingkungan RT 01 RW 05, Kelurahan Singotrunan, Banyuwangi</p>
+    </div>
+
+    <!-- JUDUL & NOMOR SURAT -->
+    <div class="judul-surat">
+        <h4>SURAT PENGANTAR</h4>
+        <p>Nomor: {{ $surat->nomor_surat }}</p>
+    </div>
+
+    <!-- ISI PEMBUKA -->
+    <p>Yang bertanda tangan di bawah ini, Ketua Rukun Tetangga (RT) 001 Rukun Warga (RW) 005 Kelurahan Singotrunan, dengan ini menerangkan bahwa:</p>
+
+    <!-- BIODATA WARGA -->
+    <table class="tabel-data">
+        <tr>
+            <td class="label">Nama Lengkap</td>
+            <td class="colon">:</td>
+            <td><strong>{{ strtoupper($warga->nama_lengkap) }}</strong></td>
+        </tr>
+        <tr>
+            <td class="label">NIK</td>
+            <td class="colon">:</td>
+            <td>{{ $warga->nik }}</td>
+        </tr>
+        <tr>
+            <td class="label">Nomor KK</td>
+            <td class="colon">:</td>
+            <td>{{ $kk->no_kk }}</td>
+        </tr>
+        <tr>
+            <td class="label">Jenis Kelamin</td>
+            <td class="colon">:</td>
+            <td>{{ $warga->jenis_kelamin == 'L' ? 'Laki-laki' : 'Perempuan' }}</td>
+        </tr>
+        <tr>
+            <td class="label">Tanggal Lahir</td>
+            <td class="colon">:</td>
+            <td>{{ \Carbon\Carbon::parse($warga->tanggal_lahir)->translatedFormat('d F Y') }}</td>
+        </tr>
+        <tr>
+            <td class="label">Status Hunian</td>
+            <td class="colon">:</td>
+            <td>Warga {{ $kk->status_hunian }}</td>
+        </tr>
+        <tr>
+            <td class="label">Alamat Lengkap</td>
+            <td class="colon">:</td>
+            <td>{{ $kk->alamat_rumah }} {{ $kk->blok_nomor ? '('.$kk->blok_nomor.')' : '' }}</td>
+        </tr>
+        <tr>
+            <td class="label">Jenis Pengantar</td>
+            <td class="colon">:</td>
+            <td><strong>{{ $surat->jenis_surat }}</strong></td>
+        </tr>
+        <tr>
+            <td class="label">Keperluan</td>
+            <td class="colon">:</td>
+            <td>{{ $surat->keperluan }}</td>
+        </tr>
+    </table>
+
+    <!-- PENUTUP -->
+    <p>Orang tersebut di atas adalah benar-benar warga kami yang berdomisili di lingkungan RT 001 RW 005 Kelurahan Singotrunan.</p>
+    <p>Demikian Surat Pengantar ini dibuat dengan sebenarnya untuk dapat dipergunakan sebagaimana mestinya.</p>
+
+    <!-- TANDA TANGAN DIGITAL QR CODE -->
+    <div class="ttd-container">
+        <div class="ttd-box">
+            <p>Banyuwangi, {{ \Carbon\Carbon::parse($surat->tanggal_disetujui)->translatedFormat('d F Y') }}<br>
+            Ketua RT 001 / RW 005</p>
+            
+            <div class="qr-code">
+                <img src="data:image/svg+xml;base64,{{ $qrCodeBase64 }}" width="95" height="95" alt="QR Validasi">
+            </div>
+
+            <p><strong><u>{{ strtoupper($ketuaRt->nama_lengkap) }}</u></strong><br>
+            <span style="font-size: 9pt;">Ditandatangani secara elektronik</span></p>
+        </div>
+        <div class="clear"></div>
+    </div>
+
+    <!-- FOOTER VALIDASI -->
+    <div class="catatan-qr">
+        * Dokumen ini sah dan ditandatangani secara elektronik oleh Ketua RT. Pindai QR Code di atas untuk memverifikasi keaslian dokumen.
+    </div>
+
+</body>
+</html>
+Gunakan kode dengan hati-hati.
+(Catatan: Sesuaikan teks Kop RT/RW dan alamat sekretariat pada bagian .kop-surat dengan wilayah RT Anda).
+
+3. Update SuratController.php & Rute Verifikasi Publik
+Perbarui method verifikasi di app/Http/Controllers/Api/SuratController.php agar langsung membuat QR Code berisi URL validasi surat, merender PDF, menyimpannya ke folder storage/app/public/surat_pengantar/, dan mengembalikan tautan unduhannya ke aplikasi mobile.
+php
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\SuratPengantar;
+use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
+use SimpleSoftwareIO\QrCode\Facades\QrCode;
+
+class SuratController extends Controller
+{
+    // ... method index() dan store() tetap sama seperti sebelumnya ...
+
+    // Ketua RT menyetujui / menolak surat -> Otomatis generate PDF + QR Code
+    public function verifikasi(Request $request, $id)
+    {
+        $surat = SuratPengantar::with('warga.kartuKeluarga')->findOrFail($id);
+        
+        $request->validate([
+            'status' => 'required|in:Disetujui,Ditolak',
+            'catatan_rt' => 'nullable|string'
+        ]);
+
+        $surat->status = $request->status;
+        $surat->catatan_rt = $request->catatan_rt;
+
+        if ($request->status === 'Disetujui') {
+            $urutan = SuratPengantar::whereYear('tanggal_disetujui', now()->year)->count() + 1;
+            $nomorSurat = sprintf("%03d/SP-RT/%s/%s", $urutan, now()->format('m'), now()->year);
+            
+            $surat->nomor_surat = $nomorSurat;
+            $surat->tanggal_disetujui = now();
+
+            // 1. Buat URL validasi keaslian surat untuk isi QR Code
+            $urlValidasi = url("/api/validasi-surat/{$surat->id}?nomor=" . urlencode($nomorSurat));
+
+            // 2. Generate QR Code dalam format SVG Base64 (aman dirender DomPDF tanpa ekstensi Imagick)
+            $qrCodeBase64 = base64_encode(
+                QrCode::format('svg')->size(120)->margin(1)->generate($urlValidasi)
+            );
+
+            // 3. Render view Blade menjadi PDF
+            $pdf = Pdf::loadView('pdf.surat_pengantar', [
+                'surat'        => $surat,
+                'warga'        => $surat->warga,
+                'kk'           => $surat->warga->kartuKeluarga,
+                'ketuaRt'      => $request->user(),
+                'qrCodeBase64' => $qrCodeBase64,
+            ])->setPaper('a4', 'portrait');
+
+            // 4. Simpan file PDF ke storage/app/public/surat_pengantar/
+            $namaFile = 'surat_pengantar/SP_' . $surat->id . '_' . time() . '.pdf';
+            Storage::disk('public')->put($namaFile, $pdf->output());
+
+            $surat->file_pdf_url = Storage::url($namaFile);
+        }
+
+        $surat->save();
+
+        return response()->json([
+            'message' => $request->status === 'Disetujui' 
+                ? 'Surat disetujui dan file PDF berhasil dibuat' 
+                : 'Pengajuan surat ditolak',
+            'data' => $surat,
+            'download_url' => $surat->file_pdf_url ? url($surat->file_pdf_url) : null
+        ]);
+    }
+
+    // Endpoint publik ketika pihak Kelurahan/Kecamatan memindai QR Code pada surat
+    public function validasiPublik(Request $request, $id)
+    {
+        $surat = SuratPengantar::with('warga')->find($id);
+
+        if (!$surat || $surat->status !== 'Disetujui' || $surat->nomor_surat !== $request->query('nomor')) {
+            return response()->json([
+                'valid' => false,
+                'message' => 'Dokumen tidak ditemukan atau tidak valid.'
+            ], 404);
+        }
+
+        return response()->json([
+            'valid' => true,
+            'message' => 'Dokumen Resmi Sah Dikeluarkan oleh Sistem RT',
+            'data' => [
+                'nomor_surat' => $surat->nomor_surat,
+                'nama_warga' => $surat->warga->nama_lengkap,
+                'jenis_surat' => $surat->jenis_surat,
+                'keperluan' => $surat->keperluan,
+                'tanggal_disetujui' => $surat->tanggal_disetujui,
+            ]
+        ]);
+    }
+}
+Gunakan kode dengan hati-hati.
+
+4. Tambahkan Rute Validasi QR Code (routes/api.php)
+Tambahkan satu rute publik (tanpa auth:sanctum) di luar grup middleware agar saat petugas kelurahan atau instansi lain memindai QR Code pada cetakan kertas surat warga, status keasliannya langsung tampil di browser HP mereka:
+php
+// Rute publik untuk verifikasi QR Code surat pengantar
+Route::get('/validasi-surat/{id}', [SuratController::class, 'validasiPublik']);
+Gunakan kode dengan hati-hati.
+
+Langkah Pengembangan Selanjutnya
+Beri tahu saya bagian mana yang ingin Anda lanjutkan berikutnya:
+CRUD Data Warga & KK + Auto-Tagihan Iuran: Membuat endpoint manajemen anggota keluarga serta Command Scheduler Laravel agar setiap tanggal 1 otomatis membuat tagihan iuran bulanan seluruh KK aktif.
+Aplikasi Mobile (Flutter): Membuat proyek Flutter lengkap (Login, Dashboard Warga, Form Pengajuan Surat + tombol Unduh PDF, serta halaman Persetujuan Surat khusus Ketua RT).
+Berikut adalah kode lengkap Controller CRUD Data Warga & Kartu Keluarga serta Laravel Command Scheduler untuk pembuatan tagihan iuran bulanan otomatis setiap tanggal 1.
+Struktur ini memungkinkan pengurus RT mengelola data penduduk secara terpusat, sementara warga dapat melihat profil anggota keluarganya sendiri dan mengecek tagihan bulanan tanpa input manual berulang kali.
+
+1. Controller CRUD Kartu Keluarga & Warga (app/Http/Controllers/Api/WargaController.php)
+Controller ini menangani pendaftaran KK baru (sekaligus otomatis membuat akun kepala keluarga), penambahan anggota keluarga baru (istri/anak/famili), pembaruan data, serta rekap statistik demografi untuk dashboard Ketua RT.
+php
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\KartuKeluarga;
+use App\Models\Warga;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+
+class WargaController extends Controller
+{
+    // Rekap Demografi & Daftar KK (Untuk Pengurus/RT)
+    public function indexKk(Request $request)
+    {
+        $search = $request->query('search');
+
+        $query = KartuKeluarga::with('anggota')
+            ->when($search, function ($q) use ($search) {
+                $q->where('no_kk', 'ilike', "%{$search}%")
+                  ->orWhere('kepala_keluarga', 'ilike', "%{$search}%")
+                  ->orWhere('blok_nomor', 'ilike', "%{$search}%");
+            })
+            ->orderBy('blok_nomor')
+            ->get();
+
+        // Statistik ringkas warga RT
+        $statistik = [
+            'total_kk_aktif' => KartuKeluarga::where('status_aktif', true)->count(),
+            'total_warga'    => Warga::count(),
+            'laki_laki'      => Warga::where('jenis_kelamin', 'L')->count(),
+            'perempuan'      => Warga::where('jenis_kelamin', 'P')->count(),
+            'warga_tetap'    => KartuKeluarga::where('status_hunian', 'Tetap')->count(),
+            'warga_kontrak'  => KartuKeluarga::whereIn('status_hunian', ['Kontrak', 'Kos'])->count(),
+        ];
+
+        return response()->json([
+            'statistik' => $statistik,
+            'data'      => $query
+        ]);
+    }
+
+    // Detail KK & Daftar Anggota Keluarga (Warga bisa lihat KK miliknya sendiri)
+    public function showKk(Request $request, $id)
+    {
+        $user = $request->user();
+        $kkId = ($user->role === 'warga') ? $user->kk_id : $id;
+
+        $kk = KartuKeluarga::with(['anggota', 'iuran' => function ($q) {
+            $q->orderByDesc('tahun')->orderByDesc('bulan');
+        }])->findOrFail($kkId);
+
+        return response()->json(['data' => $kk]);
+    }
+
+    // Tambah KK Baru sekaligus Kepala Keluarga
+    public function storeKk(Request $request)
+    {
+        $validated = $request->validate([
+            'no_kk'           => 'required|digits:16|unique:kartu_keluarga,no_kk',
+            'kepala_keluarga' => 'required|string|max:100',
+            'alamat_rumah'    => 'required|string',
+            'blok_nomor'      => 'nullable|string|max:20',
+            'status_hunian'   => 'required|in:Tetap,Kontrak,Kos',
+            // Data Kepala Keluarga untuk login aplikasi
+            'nik'             => 'required|digits:16|unique:warga,nik',
+            'jenis_kelamin'   => 'required|in:L,P',
+            'tanggal_lahir'   => 'required|date',
+            'no_hp'           => 'nullable|string|max:15|unique:warga,no_hp',
+        ]);
+
+        return DB::transaction(function () use ($validated) {
+            $kk = KartuKeluarga::create([
+                'no_kk'           => $validated['no_kk'],
+                'kepala_keluarga' => $validated['kepala_keluarga'],
+                'alamat_rumah'    => $validated['alamat_rumah'],
+                'blok_nomor'      => $validated['blok_nomor'] ?? null,
+                'status_hunian'   => $validated['status_hunian'],
+                'status_aktif'    => true,
+            ]);
+
+            // Default password awal menggunakan 6 digit terakhir NIK
+            $defaultPassword = substr($validated['nik'], -6);
+
+            $kepala = Warga::create([
+                'kk_id'             => $kk->id,
+                'nik'               => $validated['nik'],
+                'nama_lengkap'      => $validated['kepala_keluarga'],
+                'jenis_kelamin'     => $validated['jenis_kelamin'],
+                'tanggal_lahir'     => $validated['tanggal_lahir'],
+                'hubungan_keluarga' => 'Kepala Keluarga',
+                'no_hp'             => $validated['no_hp'] ?? null,
+                'password'          => Hash::make($defaultPassword),
+                'role'              => 'warga',
+            ]);
+
+            return response()->json([
+                'message'          => 'Data KK dan Kepala Keluarga berhasil ditambahkan',
+                'default_password' => $defaultPassword,
+                'data'             => $kk->load('anggota')
+            ], 201);
+        });
+    }
+
+    // Tambah Anggota Keluarga ke dalam KK yang sudah ada
+    public function storeAnggota(Request $request, $kkId)
+    {
+        $kk = KartuKeluarga::findOrFail($kkId);
+
+        $validated = $request->validate([
+            'nik'               => 'required|digits:16|unique:warga,nik',
+            'nama_lengkap'      => 'required|string|max:100',
+            'jenis_kelamin'     => 'required|in:L,P',
+            'tanggal_lahir'     => 'required|date',
+            'hubungan_keluarga' => 'required|string|max:30', // Istri, Anak, Orang Tua, dll
+            'no_hp'             => 'nullable|string|max:15|unique:warga,no_hp',
+            'buat_akun_login'   => 'boolean'
+        ]);
+
+        $password = !empty($validated['buat_akun_login']) 
+            ? Hash::make(substr($validated['nik'], -6)) 
+            : null;
+
+        $anggota = Warga::create([
+            'kk_id'             => $kk->id,
+            'nik'               => $validated['nik'],
+            'nama_lengkap'      => $validated['nama_lengkap'],
+            'jenis_kelamin'     => $validated['jenis_kelamin'],
+            'tanggal_lahir'     => $validated['tanggal_lahir'],
+            'hubungan_keluarga' => $validated['hubungan_keluarga'],
+            'no_hp'             => $validated['no_hp'] ?? null,
+            'password'          => $password,
+            'role'              => 'warga',
+        ]);
+
+        return response()->json([
+            'message' => 'Anggota keluarga berhasil ditambahkan',
+            'data'    => $anggota
+        ], 201);
+    }
+
+    // Update Data Anggota Warga (termasuk ubah role menjadi pengurus/ketua_rt)
+    public function updateAnggota(Request $request, $id)
+    {
+        $warga = Warga::findOrFail($id);
+
+        $validated = $request->validate([
+            'nama_lengkap'      => 'sometimes|string|max:100',
+            'jenis_kelamin'     => 'sometimes|in:L,P',
+            'tanggal_lahir'     => 'sometimes|date',
+            'hubungan_keluarga' => 'sometimes|string|max:30',
+            'no_hp'             => 'nullable|string|max:15|unique:warga,no_hp,' . $warga->id,
+            'role'              => 'sometimes|in:warga,pengurus,ketua_rt',
+            'reset_password'    => 'nullable|boolean'
+        ]);
+
+        if (!empty($validated['reset_password'])) {
+            $validated['password'] = Hash::make(substr($warga->nik, -6));
+        }
+
+        $warga->update($validated);
+
+        return response()->json([
+            'message' => 'Data warga diperbarui',
+            'data'    => $warga
+        ]);
+    }
+
+    // Nonaktifkan KK (Misal warga pindah rumah) agar tidak ditagih iuran bulan depan
+    public function nonaktifkanKk($id)
+    {
+        $kk = KartuKeluarga::findOrFail($id);
+        $kk->update(['status_aktif' => false]);
+
+        return response()->json(['message' => 'Status KK dinonaktifkan (pindah/tidak aktif)']);
+    }
+}
+Gunakan kode dengan hati-hati.
+
+2. Artisan Command Auto-Tagihan Iuran (app/Console/Commands/GenerateIuranBulanan.php)
+Buat perintah Artisan baru melalui terminal:
+bash
+php artisan make:command GenerateIuranBulanan
+Gunakan kode dengan hati-hati.
+Lalu isi file app/Console/Commands/GenerateIuranBulanan.php dengan kode berikut. Perintah ini dapat membedakan besaran iuran berdasarkan status hunian (misalnya warga tetap Rp 25.000, warga kontrak/kos Rp 15.000) dan menggunakan firstOrCreate sehingga aman dijalankan ulang tanpa membuat tagihan ganda.
+php
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\IuranWarga;
+use App\Models\KartuKeluarga;
+use Illuminate\Console\Command;
+
+class GenerateIuranBulanan extends Command
+{
+    // Nama perintah yang dipanggil scheduler atau manual via terminal
+    protected $signature = 'rt:generate-iuran {--nominal=25000 : Nominal iuran standar per KK}';
+
+    protected $description = 'Membuat tagihan iuran bulanan otomatis untuk seluruh Kartu Keluarga aktif';
+
+    public function handle(): int
+    {
+        $bulan = now()->month;
+        $tahun = now()->year;
+        $nominalStandar = (float) $this->option('nominal');
+
+        $daftarKkAktif = KartuKeluarga::where('status_aktif', true)->get();
+        $jumlahDibuat = 0;
+
+        foreach ($daftarKkAktif as $kk) {
+            // Opsional: Sesuaikan nominal jika warga berstatus Kos/Kontrak
+            $nominalTagihan = ($kk->status_hunian === 'Kos') 
+                ? ($nominalStandar * 0.6) 
+                : $nominalStandar;
+
+            $iuran = IuranWarga::firstOrCreate(
+                [
+                    'kk_id' => $kk->id,
+                    'bulan' => $bulan,
+                    'tahun' => $tahun,
+                ],
+                [
+                    'nominal'      => $nominalTagihan,
+                    'status_bayar' => 'Belum Bayar',
+                ]
+            );
+
+            if ($iuran->wasRecentlyCreated) {
+                $jumlahDibuat++;
+            }
+        }
+
+        $this->info("Selesai: {$jumlahDibuat} tagihan iuran baru dibuat untuk periode {$bulan}/{$tahun}.");
+        return Command::SUCCESS;
+    }
+}
+Gunakan kode dengan hati-hati.
+(Anda juga bisa mengujinya langsung kapan saja lewat terminal dengan perintah: php artisan rt:generate-iuran --nominal=30000)
+
+3. Penjadwalan Otomatis Tanggal 1 (routes/console.php)
+Pada Laravel versi terbaru (Laravel 11/12), daftarkan jadwal eksekusi otomatis di dalam file routes/console.php agar berjalan setiap tanggal 1 pukul 00:05 dini hari:
+php
+<?php
+
+use Illuminate\Support\Facades\Schedule;
+
+// Jalankan pembuatan tagihan iuran warga setiap tanggal 1 jam 00:05 WIB
+Schedule::command('rt:generate-iuran --nominal=25000')
+    ->monthlyOn(1, '00:05')
+    ->timezone('Asia/Jakarta')
+    ->withoutOverlapping();
+Gunakan kode dengan hati-hati.
+(Agar scheduler berjalan otomatis di server VPS/Linux, pastikan satu baris cron job Laravel sudah terpasang di server: * * * * * cd /path-ke-project-rt && php artisan schedule:run >> /dev/null 2>&1)
+
+4. Tambahan Rute API Warga & KK (routes/api.php)
+Tambahkan endpoint manajemen warga dan KK berikut ke dalam grup Route::middleware('auth:sanctum') di routes/api.php:
+php
+use App\Http\Controllers\Api\WargaController;
+
+// Manajemen Data KK & Warga
+Route::get('/kk', [WargaController::class, 'indexKk']);
+Route::get('/kk/{id}', [WargaController::class, 'showKk']);
+Route::post('/kk', [WargaController::class, 'storeKk']);
+Route::post('/kk/{kkId}/anggota', [WargaController::class, 'storeAnggota']);
+Route::put('/warga/{id}', [WargaController::class, 'updateAnggota']);
+Route::put('/kk/{id}/nonaktifkan', [WargaController::class, 'nonaktifkanKk']);
+Gunakan kode dengan hati-hati.
+
+Langkah Pengembangan Selanjutnya
+Seluruh fondasi Backend Laravel + PostgreSQL (Database, Autentikasi, Surat PDF + QR Code, Kas & Iuran Otomatis, Data Warga, Pengumuman & Aduan) kini sudah siap digunakan.
+Apakah Anda ingin melanjutkan ke tahap pembuatan Aplikasi Mobile (Flutter) sekarang? Jika ya, saya akan buatkan:
+Struktur folder proyek Flutter beserta konfigurasi HTTP Client (Dio/http) ke API Laravel.
+Halaman Login dan Dashboard Utama (yang otomatis menyesuaikan tampilan menu untuk Warga dan Ketua RT).
+Halaman Pengajuan Surat Pengantar lengkap dengan tombol Unduh/Buka PDF.
+Berikut adalah kode lengkap Controller CRUD Data Warga & Kartu Keluarga serta Laravel Command Scheduler untuk pembuatan tagihan iuran bulanan otomatis setiap tanggal 1.
+Struktur ini memungkinkan pengurus RT mengelola data penduduk secara terpusat, sementara warga dapat melihat profil anggota keluarganya sendiri dan mengecek tagihan bulanan tanpa input manual berulang kali.
+
+1. Controller CRUD Kartu Keluarga & Warga (app/Http/Controllers/Api/WargaController.php)
+Controller ini menangani pendaftaran KK baru (sekaligus otomatis membuat akun kepala keluarga), penambahan anggota keluarga baru (istri/anak/famili), pembaruan data, serta rekap statistik demografi untuk dashboard Ketua RT.
+php
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\KartuKeluarga;
+use App\Models\Warga;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+
+class WargaController extends Controller
+{
+    // Rekap Demografi & Daftar KK (Untuk Pengurus/RT)
+    public function indexKk(Request $request)
+    {
+        $search = $request->query('search');
+
+        $query = KartuKeluarga::with('anggota')
+            ->when($search, function ($q) use ($search) {
+                $q->where('no_kk', 'ilike', "%{$search}%")
+                  ->orWhere('kepala_keluarga', 'ilike', "%{$search}%")
+                  ->orWhere('blok_nomor', 'ilike', "%{$search}%");
+            })
+            ->orderBy('blok_nomor')
+            ->get();
+
+        // Statistik ringkas warga RT
+        $statistik = [
+            'total_kk_aktif' => KartuKeluarga::where('status_aktif', true)->count(),
+            'total_warga'    => Warga::count(),
+            'laki_laki'      => Warga::where('jenis_kelamin', 'L')->count(),
+            'perempuan'      => Warga::where('jenis_kelamin', 'P')->count(),
+            'warga_tetap'    => KartuKeluarga::where('status_hunian', 'Tetap')->count(),
+            'warga_kontrak'  => KartuKeluarga::whereIn('status_hunian', ['Kontrak', 'Kos'])->count(),
+        ];
+
+        return response()->json([
+            'statistik' => $statistik,
+            'data'      => $query
+        ]);
+    }
+
+    // Detail KK & Daftar Anggota Keluarga (Warga bisa lihat KK miliknya sendiri)
+    public function showKk(Request $request, $id)
+    {
+        $user = $request->user();
+        $kkId = ($user->role === 'warga') ? $user->kk_id : $id;
+
+        $kk = KartuKeluarga::with(['anggota', 'iuran' => function ($q) {
+            $q->orderByDesc('tahun')->orderByDesc('bulan');
+        }])->findOrFail($kkId);
+
+        return response()->json(['data' => $kk]);
+    }
+
+    // Tambah KK Baru sekaligus Kepala Keluarga
+    public function storeKk(Request $request)
+    {
+        $validated = $request->validate([
+            'no_kk'           => 'required|digits:16|unique:kartu_keluarga,no_kk',
+            'kepala_keluarga' => 'required|string|max:100',
+            'alamat_rumah'    => 'required|string',
+            'blok_nomor'      => 'nullable|string|max:20',
+            'status_hunian'   => 'required|in:Tetap,Kontrak,Kos',
+            // Data Kepala Keluarga untuk login aplikasi
+            'nik'             => 'required|digits:16|unique:warga,nik',
+            'jenis_kelamin'   => 'required|in:L,P',
+            'tanggal_lahir'   => 'required|date',
+            'no_hp'           => 'nullable|string|max:15|unique:warga,no_hp',
+        ]);
+
+        return DB::transaction(function () use ($validated) {
+            $kk = KartuKeluarga::create([
+                'no_kk'           => $validated['no_kk'],
+                'kepala_keluarga' => $validated['kepala_keluarga'],
+                'alamat_rumah'    => $validated['alamat_rumah'],
+                'blok_nomor'      => $validated['blok_nomor'] ?? null,
+                'status_hunian'   => $validated['status_hunian'],
+                'status_aktif'    => true,
+            ]);
+
+            // Default password awal menggunakan 6 digit terakhir NIK
+            $defaultPassword = substr($validated['nik'], -6);
+
+            $kepala = Warga::create([
+                'kk_id'             => $kk->id,
+                'nik'               => $validated['nik'],
+                'nama_lengkap'      => $validated['kepala_keluarga'],
+                'jenis_kelamin'     => $validated['jenis_kelamin'],
+                'tanggal_lahir'     => $validated['tanggal_lahir'],
+                'hubungan_keluarga' => 'Kepala Keluarga',
+                'no_hp'             => $validated['no_hp'] ?? null,
+                'password'          => Hash::make($defaultPassword),
+                'role'              => 'warga',
+            ]);
+
+            return response()->json([
+                'message'          => 'Data KK dan Kepala Keluarga berhasil ditambahkan',
+                'default_password' => $defaultPassword,
+                'data'             => $kk->load('anggota')
+            ], 201);
+        });
+    }
+
+    // Tambah Anggota Keluarga ke dalam KK yang sudah ada
+    public function storeAnggota(Request $request, $kkId)
+    {
+        $kk = KartuKeluarga::findOrFail($kkId);
+
+        $validated = $request->validate([
+            'nik'               => 'required|digits:16|unique:warga,nik',
+            'nama_lengkap'      => 'required|string|max:100',
+            'jenis_kelamin'     => 'required|in:L,P',
+            'tanggal_lahir'     => 'required|date',
+            'hubungan_keluarga' => 'required|string|max:30', // Istri, Anak, Orang Tua, dll
+            'no_hp'             => 'nullable|string|max:15|unique:warga,no_hp',
+            'buat_akun_login'   => 'boolean'
+        ]);
+
+        $password = !empty($validated['buat_akun_login']) 
+            ? Hash::make(substr($validated['nik'], -6)) 
+            : null;
+
+        $anggota = Warga::create([
+            'kk_id'             => $kk->id,
+            'nik'               => $validated['nik'],
+            'nama_lengkap'      => $validated['nama_lengkap'],
+            'jenis_kelamin'     => $validated['jenis_kelamin'],
+            'tanggal_lahir'     => $validated['tanggal_lahir'],
+            'hubungan_keluarga' => $validated['hubungan_keluarga'],
+            'no_hp'             => $validated['no_hp'] ?? null,
+            'password'          => $password,
+            'role'              => 'warga',
+        ]);
+
+        return response()->json([
+            'message' => 'Anggota keluarga berhasil ditambahkan',
+            'data'    => $anggota
+        ], 201);
+    }
+
+    // Update Data Anggota Warga (termasuk ubah role menjadi pengurus/ketua_rt)
+    public function updateAnggota(Request $request, $id)
+    {
+        $warga = Warga::findOrFail($id);
+
+        $validated = $request->validate([
+            'nama_lengkap'      => 'sometimes|string|max:100',
+            'jenis_kelamin'     => 'sometimes|in:L,P',
+            'tanggal_lahir'     => 'sometimes|date',
+            'hubungan_keluarga' => 'sometimes|string|max:30',
+            'no_hp'             => 'nullable|string|max:15|unique:warga,no_hp,' . $warga->id,
+            'role'              => 'sometimes|in:warga,pengurus,ketua_rt',
+            'reset_password'    => 'nullable|boolean'
+        ]);
+
+        if (!empty($validated['reset_password'])) {
+            $validated['password'] = Hash::make(substr($warga->nik, -6));
+        }
+
+        $warga->update($validated);
+
+        return response()->json([
+            'message' => 'Data warga diperbarui',
+            'data'    => $warga
+        ]);
+    }
+
+    // Nonaktifkan KK (Misal warga pindah rumah) agar tidak ditagih iuran bulan depan
+    public function nonaktifkanKk($id)
+    {
+        $kk = KartuKeluarga::findOrFail($id);
+        $kk->update(['status_aktif' => false]);
+
+        return response()->json(['message' => 'Status KK dinonaktifkan (pindah/tidak aktif)']);
+    }
+}
+Gunakan kode dengan hati-hati.
+
+2. Artisan Command Auto-Tagihan Iuran (app/Console/Commands/GenerateIuranBulanan.php)
+Buat perintah Artisan baru melalui terminal:
+bash
+php artisan make:command GenerateIuranBulanan
+Gunakan kode dengan hati-hati.
+Lalu isi file app/Console/Commands/GenerateIuranBulanan.php dengan kode berikut. Perintah ini dapat membedakan besaran iuran berdasarkan status hunian (misalnya warga tetap Rp 25.000, warga kontrak/kos Rp 15.000) dan menggunakan firstOrCreate sehingga aman dijalankan ulang tanpa membuat tagihan ganda.
+php
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\IuranWarga;
+use App\Models\KartuKeluarga;
+use Illuminate\Console\Command;
+
+class GenerateIuranBulanan extends Command
+{
+    // Nama perintah yang dipanggil scheduler atau manual via terminal
+    protected $signature = 'rt:generate-iuran {--nominal=25000 : Nominal iuran standar per KK}';
+
+    protected $description = 'Membuat tagihan iuran bulanan otomatis untuk seluruh Kartu Keluarga aktif';
+
+    public function handle(): int
+    {
+        $bulan = now()->month;
+        $tahun = now()->year;
+        $nominalStandar = (float) $this->option('nominal');
+
+        $daftarKkAktif = KartuKeluarga::where('status_aktif', true)->get();
+        $jumlahDibuat = 0;
+
+        foreach ($daftarKkAktif as $kk) {
+            // Opsional: Sesuaikan nominal jika warga berstatus Kos/Kontrak
+            $nominalTagihan = ($kk->status_hunian === 'Kos') 
+                ? ($nominalStandar * 0.6) 
+                : $nominalStandar;
+
+            $iuran = IuranWarga::firstOrCreate(
+                [
+                    'kk_id' => $kk->id,
+                    'bulan' => $bulan,
+                    'tahun' => $tahun,
+                ],
+                [
+                    'nominal'      => $nominalTagihan,
+                    'status_bayar' => 'Belum Bayar',
+                ]
+            );
+
+            if ($iuran->wasRecentlyCreated) {
+                $jumlahDibuat++;
+            }
+        }
+
+        $this->info("Selesai: {$jumlahDibuat} tagihan iuran baru dibuat untuk periode {$bulan}/{$tahun}.");
+        return Command::SUCCESS;
+    }
+}
+Gunakan kode dengan hati-hati.
+(Anda juga bisa mengujinya langsung kapan saja lewat terminal dengan perintah: php artisan rt:generate-iuran --nominal=30000)
+
+3. Penjadwalan Otomatis Tanggal 1 (routes/console.php)
+Pada Laravel versi terbaru (Laravel 11/12), daftarkan jadwal eksekusi otomatis di dalam file routes/console.php agar berjalan setiap tanggal 1 pukul 00:05 dini hari:
+php
+<?php
+
+use Illuminate\Support\Facades\Schedule;
+
+// Jalankan pembuatan tagihan iuran warga setiap tanggal 1 jam 00:05 WIB
+Schedule::command('rt:generate-iuran --nominal=25000')
+    ->monthlyOn(1, '00:05')
+    ->timezone('Asia/Jakarta')
+    ->withoutOverlapping();
+Gunakan kode dengan hati-hati.
+(Agar scheduler berjalan otomatis di server VPS/Linux, pastikan satu baris cron job Laravel sudah terpasang di server: * * * * * cd /path-ke-project-rt && php artisan schedule:run >> /dev/null 2>&1)
+
+4. Tambahan Rute API Warga & KK (routes/api.php)
+Tambahkan endpoint manajemen warga dan KK berikut ke dalam grup Route::middleware('auth:sanctum') di routes/api.php:
+php
+use App\Http\Controllers\Api\WargaController;
+
+// Manajemen Data KK & Warga
+Route::get('/kk', [WargaController::class, 'indexKk']);
+Route::get('/kk/{id}', [WargaController::class, 'showKk']);
+Route::post('/kk', [WargaController::class, 'storeKk']);
+Route::post('/kk/{kkId}/anggota', [WargaController::class, 'storeAnggota']);
+Route::put('/warga/{id}', [WargaController::class, 'updateAnggota']);
+Route::put('/kk/{id}/nonaktifkan', [WargaController::class, 'nonaktifkanKk']);
+Gunakan kode dengan hati-hati.
+
+Langkah Pengembangan Selanjutnya
+Seluruh fondasi Backend Laravel + PostgreSQL (Database, Autentikasi, Surat PDF + QR Code, Kas & Iuran Otomatis, Data Warga, Pengumuman & Aduan) kini sudah siap digunakan.
+Apakah Anda ingin melanjutkan ke tahap pembuatan Aplikasi Mobile (Flutter) sekarang? Jika ya, saya akan buatkan:
+Struktur folder proyek Flutter beserta konfigurasi HTTP Client (Dio/http) ke API Laravel.
+Halaman Login dan Dashboard Utama (yang otomatis menyesuaikan tampilan menu untuk Warga dan Ketua RT).
+Halaman Pengajuan Surat Pengantar lengkap dengan tombol Unduh/Buka PDF.
+Berikut adalah rancangan struktur proyek Flutter, konfigurasi HTTP Client (Dio), serta kode lengkap untuk halaman Login, Dashboard berbasis Role (Warga & Ketua RT), dan Pengajuan Surat Pengantar dengan tombol Unduh/Buka PDF.
+
+1. Struktur Folder & Dependensi (pubspec.yaml)
+Buat proyek baru dengan flutter create aplikasi_warga_rt, lalu tambahkan paket berikut di bagian dependencies pada pubspec.yaml:
+yaml
+dependencies:
+  flutter:
+    sdk: flutter
+  dio: ^5.7.0                  # HTTP Client ke API Laravel
+  shared_preferences: ^2.3.2   # Menyimpan token Sanctum & data user lokal
+  url_launcher: ^6.3.1         # Membuka/mengunduh file PDF surat pengantar
+  image_picker: ^1.1.2         # Ambil foto KTP/KK untuk lampiran
+Gunakan kode dengan hati-hati.
+Susun folder di dalam lib/ agar kode rapi dan mudah dikembangkan:
+text
+lib/
+├── core/
+│   ├── api_client.dart        # Konfigurasi Dio, Base URL & Token Interceptor
+│   └── session_manager.dart   # Simpan & baca Token + Role user
+├── models/
+│   └── surat_model.dart       # Model data Surat Pengantar
+├── screens/
+│   ├── login_screen.dart      # Halaman Login NIK / No HP
+│   ├── dashboard_screen.dart  # Dashboard dinamis (Warga vs Ketua RT)
+│   └── surat_screen.dart      # List Surat, Form Ajukan, Setujui & Buka PDF
+└── main.dart                  # Entry point aplikasi
+Gunakan kode dengan hati-hati.
+
+2. Konfigurasi Session & HTTP Client (Dio)
+A. lib/core/session_manager.dart
+Menyimpan token autentikasi Laravel Sanctum, nama lengkap, dan role (warga, pengurus, atau ketua_rt) di memori HP.
+dart
+import 'dart:convert';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class SessionManager {
+  static const _tokenKey = 'auth_token';
+  static const _userKey = 'user_data';
+
+  static Future<void> saveSession(String token, Map<String, dynamic> user) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_tokenKey, token);
+    await prefs.setString(_userKey, jsonEncode(user));
+  }
+
+  static Future<String?> getToken() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_tokenKey);
+  }
+
+  static Future<Map<String, dynamic>?> getUser() async {
+    final prefs = await SharedPreferences.getInstance();
+    final data = prefs.getString(_userKey);
+    return data != null ? jsonDecode(data) : null;
+  }
+
+  static Future<void> clearSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.clear();
+  }
+}
+Gunakan kode dengan hati-hati.
+B. lib/core/api_client.dart
+Mengatur alamat server Laravel Anda dan menyisipkan header Authorization: Bearer <token> secara otomatis ke setiap permintaan API.
+dart
+import 'package:dio/dio.dart';
+import 'session_manager.dart';
+
+class ApiClient {
+  // Gunakan 10.0.2.2 jika menjalankan di Emulator Android, atau IP lokal/domain server Anda
+  static const String baseUrl = 'http://10.0.2';
+
+  static final Dio dio = Dio(
+    BaseOptions(
+      baseUrl: baseUrl,
+      connectTimeout: const Duration(seconds: 15),
+      receiveTimeout: const Duration(seconds: 15),
+      headers: {'Accept': 'application/json'},
+    ),
+  )..interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) async {
+          final token = await SessionManager.getToken();
+          if (token != null) {
+            options.headers['Authorization'] = 'Bearer $token';
+          }
+          return handler.next(options);
+        },
+      ),
+    );
+}
+Gunakan kode dengan hati-hati.
+
+3. Halaman Login (lib/screens/login_screen.dart)
+Warga maupun pengurus RT masuk menggunakan NIK atau Nomor HP yang terdaftar di database.
+dart
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import '../core/api_client.dart';
+import '../core/session_manager.dart';
+import 'dashboard_screen.dart';
+
+class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  final _loginController = TextEditingController();
+  final _passwordController = TextEditingController();
+  bool _isLoading = false;
+
+  Future<void> _handleLogin() async {
+    if (_loginController.text.isEmpty || _passwordController.text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('NIK/No. HP dan Password wajib diisi')),
+      );
+      return;
+    }
+
+    setState(() => _isLoading = true);
+
+    try {
+      final response = await ApiClient.dio.post('/login', data: {
+        'login': _loginController.text.trim(),
+        'password': _passwordController.text,
+      });
+
+      final token = response.data['token'];
+      final user = response.data['user'];
+
+      await SessionManager.saveSession(token, user);
+
+      if (!mounted) return;
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (_) => const DashboardScreen()),
+      );
+    } on DioException catch (e) {
+      final msg = e.response?.data['message'] ?? 'Gagal terhubung ke server';
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.teal.shade50,
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Card(
+            elevation: 4,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.home_work_rounded, size: 64, color: Colors.teal.shade700),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Sistem Pelayanan Warga RT',
+                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                  ),
+                  const Text('Silakan masuk dengan NIK atau No. HP', style: TextStyle(color: Colors.grey)),
+                  const SizedBox(height: 24),
+                  TextField(
+                    controller: _loginController,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'NIK / Nomor HP',
+                      prefixIcon: Icon(Icons.person),
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: _passwordController,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Password',
+                      prefixIcon: Icon(Icons.lock),
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 48,
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.teal.shade700,
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: _isLoading ? null : _handleLogin,
+                      child: _isLoading
+                          ? const CircularProgressIndicator(color: Colors.white)
+                          : const Text('MASUK', style: TextStyle(fontWeight: FontWeight.bold)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+Gunakan kode dengan hati-hati.
+
+4. Dashboard Utama Dinamis (lib/screens/dashboard_screen.dart)
+Halaman ini membaca role dari sesi login. Jika pengguna adalah Ketua RT / Pengurus, menu manajemen tambahan (Verifikasi Surat Masuk, Data Penduduk KK, dan Verifikasi Iuran) otomatis muncul di layar.
+dart
+import 'package:flutter/material.dart';
+import '../core/session_manager.dart';
+import 'login_screen.dart';
+import 'surat_screen.dart';
+
+class DashboardScreen extends StatefulWidget {
+  const DashboardScreen({super.key});
+
+  @override
+  State<DashboardScreen> createState() => _DashboardScreenState();
+}
+
+class _DashboardScreenState extends State<DashboardScreen> {
+  Map<String, dynamic>? _user;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadUser();
+  }
+
+  Future<void> _loadUser() async {
+    final user = await SessionManager.getUser();
+    setState(() => _user = user);
+  }
+
+  Future<void> _logout() async {
+    await SessionManager.clearSession();
+    if (!mounted) return;
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(builder: (_) => const LoginScreen()),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_user == null) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+
+    final String role = _user!['role'] ?? 'warga';
+    final bool isPengurus = (role == 'ketua_rt' || role == 'pengurus');
+    final kk = _user!['kartu_keluarga'];
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Portal Warga RT'),
+        backgroundColor: Colors.teal.shade700,
+        foregroundColor: Colors.white,
+        actions: [
+          IconButton(icon: const Icon(Icons.logout), onPressed: _logout, tooltip: 'Keluar'),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          // Kartu Identitas Warga / Pengurus
+          Container(
+            padding: const EdgeInsets.all(18),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(colors: [Colors.teal.shade700, Colors.teal.shade500]),
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      _user!['nama_lengkap'],
+                      style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
+                    ),
+                    Chip(
+                      label: Text(
+                        isPengurus ? 'PENGURUS / RT' : 'WARGA',
+                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+                      ),
+                      backgroundColor: Colors.amber.shade200,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text('NIK: ${_user!['nik']}', style: const TextStyle(color: Colors.white70)),
+                if (kk != null)
+                  Text(
+                    'Alamat: ${kk['alamat_rumah']} (${kk['blok_nomor'] ?? '-'})',
+                    style: const TextStyle(color: Colors.white70),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          // Menu Utama Warga
+          const Text('Layanan Mandiri Warga', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 12),
+          GridView.count(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            crossAxisCount: 2,
+            crossAxisSpacing: 12,
+            mainAxisSpacing: 12,
+            childAspectRatio: 1.25,
+            children: [
+              _menuCard(
+                icon: Icons.description_rounded,
+                title: isPengurus ? 'Kelola Surat Pengantar' : 'Surat Pengantar',
+                subtitle: isPengurus ? 'Verifikasi & Cetak PDF' : 'Ajukan & Unduh PDF',
+                color: Colors.blue,
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => SuratScreen(isPengurus: isPengurus)),
+                ),
+              ),
+              _menuCard(
+                icon: Icons.account_balance_wallet_rounded,
+                title: 'Kas & Iuran RT',
+                subtitle: 'Tagihan & Transparansi',
+                color: Colors.green,
+                onTap: () {}, // Sambungkan ke KeuanganScreen
+              ),
+              _menuCard(
+                icon: Icons.campaign_rounded,
+                title: 'Pengumuman RT',
+                subtitle: 'Info Kerja Bakti & Rapat',
+                color: Colors.orange,
+                onTap: () {}, // Sambungkan ke PengumumanScreen
+              ),
+              _menuCard(
+                icon: Icons.report_problem_rounded,
+                title: 'Lapor / Aduan',
+                subtitle: 'Keluhan Lingkungan',
+                color: Colors.red,
+                onTap: () {}, // Sambungkan ke AduanScreen
+              ),
+            ],
+          ),
+
+          // Bagian Khusus Pengurus / Ketua RT
+          if (isPengurus) ...[
+            const SizedBox(height: 24),
+            const Text('Administrasi Pengurus RT', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 12),
+            Card(
+              child: ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: Colors.teal.shade100,
+                  child: Icon(Icons.family_restroom, color: Colors.teal.shade800),
+                ),
+                title: const Text('Data Warga & Kartu Keluarga'),
+                subtitle: const Text('Tambah KK baru, anggota keluarga & statistik warga'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {}, // Sambungkan ke DataWargaScreen
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _menuCard({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: Card(
+        elevation: 2,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 32, color: color),
+              const Spacer(),
+              Text(title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+              const SizedBox(height: 2),
+              Text(subtitle, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+Gunakan kode dengan hati-hati.
+
+5. Halaman Surat Pengantar + Unduh PDF (lib/screens/surat_screen.dart)
+Halaman ini mencakup:
+Daftar Riwayat Surat beserta statusnya (Menunggu, Disetujui, Ditolak).
+Tombol "Setujui & Terbitkan PDF" khusus saat dibuka oleh Ketua RT.
+Tombol "Unduh / Buka Surat PDF" saat status sudah Disetujui yang langsung membuka tautan PDF bertanda tangan QR Code dari server Laravel.
+Form Pengajuan Surat Baru untuk warga.
+dart
+import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../core/api_client.dart';
+
+class SuratScreen extends StatefulWidget {
+  final bool isPengurus;
+  const SuratScreen({super.key, required this.isPengurus});
+
+  @override
+  State<SuratScreen> createState() => _SuratScreenState();
+}
+
+class _SuratScreenState extends State<SuratScreen> {
+  List<dynamic> _daftarSurat = [];
+  bool _isLoading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchSurat();
+  }
+
+  Future<void> _fetchSurat() async {
+    setState(() => _isLoading = true);
+    try {
+      final res = await ApiClient.dio.get('/surat');
+      setState(() => _daftarSurat = res.data['data']);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gagal memuat data surat')),
+      );
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  // Membuka file PDF Surat Pengantar di browser/PDF viewer HP
+  Future<void> _bukaPdf(String? filePdfUrl) async {
+    if (filePdfUrl == null) return;
+    // Ubah base URL dari /api menjadi root domain Laravel
+    final rootDomain = ApiClient.baseUrl.replaceAll('/api', '');
+    final fullUrl = filePdfUrl.startsWith('http') ? filePdfUrl : '$rootDomain$filePdfUrl';
+    final uri = Uri.parse(fullUrl);
+
+    if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Tidak dapat membuka file PDF')),
+      );
+    }
+  }
+
+  // Ketua RT Menyetujui Surat -> Trigger Auto Generate PDF di Laravel
+  Future<void> _setujuiSurat(int suratId) async {
+    try {
+      await ApiClient.dio.put('/surat/$suratId/verifikasi', data: {
+        'status': 'Disetujui',
+        'catatan_rt': 'Disetujui secara elektronik oleh Ketua RT',
+      });
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Surat disetujui & PDF QR Code telah dibuat!')),
+      );
+      _fetchSurat();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gagal memverifikasi surat')),
+      );
+    }
+  }
+
+  // Dialog Form Pengajuan Surat Baru untuk Warga
+  void _showFormPengajuan() {
+    String jenisTerpilih = 'Pengantar KTP / KK';
+    final keperluanCtrl = TextEditingController();
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+        left: 20,
+        right: 20,
+        top: 20,
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Ajukan Surat Pengantar RT', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 16),
+            DropdownButtonFormField<String>(
+              value: jenisTerpilih,
+              decoration: const InputDecoration(labelText: 'Jenis Surat', border: OutlineInputBorder()),
+              items: [
+                'Pengantar KTP / KK',
+                'Surat Keterangan Domisili',
+                'Surat Keterangan Tidak Mampu (SKTM)',
+                'Pengantar Izin Usaha',
+                'Pengantar Nikah (N1-N4)',
+              ].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
+              onChanged: (val) => setModalState(() => jenisTerpilih = val!),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: keperluanCtrl,
+              maxLines: 3,
+              decoration: const InputDecoration(
+                labelText: 'Keperluan Surat',
+                hintText: 'Contoh: Pembuatan e-KTP baru di Disdukcapil',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              height: 46,
+              child: ElevatedButton(
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.teal.shade700, foregroundColor: Colors.white),
+                onPressed: () async {
+                  if (keperluanCtrl.text.isEmpty) return;
+                  Navigator.pop(ctx);
+                  await ApiClient.dio.post('/surat', data: {
+                    'jenis_surat': jenisTerpilih,
+                    'keperluan': keperluanCtrl.text,
+                  });
+                  _fetchSurat();
+                },
+                child: const Text('KIRIM PENGAJUAN'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.isPengurus ? 'Verifikasi Surat Warga' : 'Surat Pengantar Saya'),
+        backgroundColor: Colors.teal.shade700,
+        foregroundColor: Colors.white,
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        backgroundColor: Colors.teal.shade700,
+        foregroundColor: Colors.white,
+        onPressed: _showFormPengajuan,
+        icon: const Icon(Icons.add),
+        label: const Text('Ajukan Surat'),
+      ),
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : RefreshIndicator(
+              onRefresh: _fetchSurat,
+              child: ListView.builder(
+                padding: const EdgeInsets.all(16),
+                itemCount: _daftarSurat.length,
+                itemBuilder: (context, index) {
+                  final item = _daftarSurat[index];
+                  final status = item['status'];
+                  final warga = item['warga'];
+
+                  return Card(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  item['jenis_surat'],
+                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                                ),
+                              ),
+                              _badgeStatus(status),
+                            ],
+                          ),
+                          if (widget.isPengurus && warga != null) ...[
+                            const SizedBox(height: 4),
+                            Text('Pemohon: ${warga['nama_lengkap']} (NIK: ${warga['nik']})',
+                                style: const TextStyle(fontWeight: FontWeight.w500)),
+                          ],
+                          const SizedBox(height: 6),
+                          Text('Keperluan: ${item['keperluan']}'),
+                          if (item['nomor_surat'] != null)
+                            Text('No. Surat: ${item['nomor_surat']}',
+                                style: TextStyle(color: Colors.teal.shade800, fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 12),
+
+                          // Tombol Aksi
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              if (widget.isPengurus && status == 'Menunggu')
+                                ElevatedButton.icon(
+                                  style: ElevatedButton.styleFrom(backgroundColor: Colors.green, foregroundColor: Colors.white),
+                                  onPressed: () => _setujuiSurat(item['id']),
+                                  icon: const Icon(Icons.check_circle, size: 18),
+                                  label: const Text('Setujui & Terbitkan PDF'),
+                                ),
+                              if (status == 'Disetujui' && item['file_pdf_url'] != null)
+                                ElevatedButton.icon(
+                                  style: ElevatedButton.styleFrom(backgroundColor: Colors.red.shade700, foregroundColor: Colors.white),
+                                  onPressed: () => _bukaPdf(item['file_pdf_url']),
+                                  icon: const Icon(Icons.picture_as_pdf, size: 18),
+                                  label: const Text('Unduh / Cetak PDF'),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+    );
+  }
+
+  Widget _badgeStatus(String status) {
+    Color bg = Colors.orange.shade100;
+    Color fg = Colors.orange.shade900;
+    if (status == 'Disetujui') {
+      bg = Colors.green.shade100;
+      fg = Colors.green.shade900;
+    } else if (status == 'Ditolak') {
+      bg = Colors.red.shade100;
+      fg = Colors.red.shade900;
+    }
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(12)),
+      child: Text(status, style: TextStyle(color: fg, fontSize: 12, fontWeight: FontWeight.bold)),
+    );
+  }
+}
+Gunakan kode dengan hati-hati.
+
+6. Entry Point (lib/main.dart)
+dart
+import 'package:flutter/material.dart';
+import 'core/session_manager.dart';
+import 'screens/dashboard_screen.dart';
+import 'screens/login_screen.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final token = await SessionManager.getToken();
+
+  runApp(AplikasiWargaRt(isLoggedIn: token != null));
+}
+
+class AplikasiWargaRt extends StatelessWidget {
+  final bool isLoggedIn;
+  const AplikasiWargaRt({super.key, required this.isLoggedIn});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Aplikasi Warga RT',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
+        useMaterial3: true,
+      ),
+      home: isLoggedIn ? const DashboardScreen() : const LoginScreen(),
+    );
+  }
+}
+Gunakan kode dengan hati-hati.
+
+Langkah Pengembangan Selanjutnya
+Untuk melengkapi sisa layar di aplikasi Flutter, bagian mana yang ingin Anda buatkan kodenya berikutnya?
+Halaman Keuangan & Iuran RT (Flutter): Tampilan laporan saldo kas transparan, daftar tagihan bulanan warga, unggah foto bukti transfer, dan tombol konfirmasi lunas untuk bendahara.
+Halaman Data Warga & KK (Flutter): Form tambah Kartu Keluarga & anggota keluarga baru langsung dari HP pengurus RT.
+Database Seeder Laravel: Membuat akun awal Ketua RT dan contoh data KK/warga agar Anda bisa langsung menguji login dan pembuatan surat PDF.
+
+Berikut adalah kode lengkap halaman Manajemen Data Warga & Kartu Keluarga (lib/screens/data_warga_screen.dart) untuk aplikasi Flutter. Halaman ini terhubung langsung ke endpoint WargaController di Laravel dan mencakup rekap statistik demografi RT, pencarian KK, form tambah Kartu Keluarga baru, serta form tambah anggota keluarga.
+
+1. Kode Halaman Data Warga & KK (lib/screens/data_warga_screen.dart)
+Simpan file ini di dalam folder lib/screens/data_warga_screen.dart:
+dart
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import '../core/api_client.dart';
+
+class DataWargaScreen extends StatefulWidget {
+  const DataWargaScreen({super.key});
+
+  @override
+  State<DataWargaScreen> createState() => _DataWargaScreenState();
+}
+
+class _DataWargaScreenState extends State<DataWargaScreen> {
+  List<dynamic> _daftarKk = [];
+  Map<String, dynamic> _statistik = {};
+  bool _isLoading = true;
+  final _searchCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchDataWarga();
+  }
+
+  Future<void> _fetchDataWarga([String? keyword]) async {
+    setState(() => _isLoading = true);
+    try {
+      final res = await ApiClient.dio.get(
+        '/kk',
+        queryParameters: keyword != null && keyword.isNotEmpty ? {'search': keyword} : null,
+      );
+      setState(() {
+        _statistik = res.data['statistik'] ?? {};
+        _daftarKk = res.data['data'] ?? [];
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gagal memuat data warga & KK')),
+      );
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  // =========================================================================
+  // 1. DIALOG FORM TAMBAH KARTU KELUARGA (KK) + KEPALA KELUARGA BARU
+  // =========================================================================
+  void _showFormTambahKk() {
+    final noKkCtrl = TextEditingController();
+    final namaKepalaCtrl = TextEditingController();
+    final nikKepalaCtrl = TextEditingController();
+    final alamatCtrl = TextEditingController();
+    final blokCtrl = TextEditingController();
+    final noHpCtrl = TextEditingController();
+    final tglLahirCtrl = TextEditingController();
+
+    String statusHunian = 'Tetap';
+    String jenisKelamin = 'L';
+    bool isSubmitting = false;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+            left: 20,
+            right: 20,
+            top: 20,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Tambah Kartu Keluarga (KK) Baru',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                const Text(
+                  'Password login awal otomatis menggunakan 6 digit terakhir NIK.',
+                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: noKkCtrl,
+                  keyboardType: TextInputType.number,
+                  maxLength: 16,
+                  decoration: const InputDecoration(
+                    labelText: 'Nomor KK (16 Digit)',
+                    border: OutlineInputBorder(),
+                    counterText: '',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: namaKepalaCtrl,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(
+                    labelText: 'Nama Lengkap Kepala Keluarga',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: nikKepalaCtrl,
+                  keyboardType: TextInputType.number,
+                  maxLength: 16,
+                  decoration: const InputDecoration(
+                    labelText: 'NIK Kepala Keluarga (16 Digit)',
+                    border: OutlineInputBorder(),
+                    counterText: '',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<String>(
+                        value: jenisKelamin,
+                        decoration: const InputDecoration(labelText: 'Jenis Kelamin', border: OutlineInputBorder()),
+                        items: const [
+                          DropdownMenuItem(value: 'L', child: Text('Laki-laki')),
+                          DropdownMenuItem(value: 'P', child: Text('Perempuan')),
+                        ],
+                        onChanged: (val) => setModalState(() => jenisKelamin = val!),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextField(
+                        controller: tglLahirCtrl,
+                        readOnly: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Tanggal Lahir',
+                          suffixIcon: Icon(Icons.calendar_today, size: 18),
+                          border: OutlineInputBorder(),
+                        ),
+                        onTap: () async {
+                          final picked = await showDatePicker(
+                            context: ctx,
+                            initialDate: DateTime(1985, 1, 1),
+                            firstDate: DateTime(1930),
+                            lastDate: DateTime.now(),
+                          );
+                          if (picked != null) {
+                            setModalState(() {
+                              tglLahirCtrl.text = picked.toIso8601String().split('T').first;
+                            });
+                          }
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 2,
+                      child: DropdownButtonFormField<String>(
+                        value: statusHunian,
+                        decoration: const InputDecoration(labelText: 'Status Hunian', border: OutlineInputBorder()),
+                        items: ['Tetap', 'Kontrak', 'Kos']
+                            .map((e) => DropdownMenuItem(value: e, child: Text(e)))
+                            .toList(),
+                        onChanged: (val) => setModalState(() => statusHunian = val!),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: blokCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Blok / No. Rumah',
+                          hintText: 'Misal: Blok A-12',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: alamatCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Alamat Lengkap',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: noHpCtrl,
+                  keyboardType: TextInputType.phone,
+                  decoration: const InputDecoration(
+                    labelText: 'No. HP / WhatsApp (Opsional)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 18),
+                SizedBox(
+                  width: double.infinity,
+                  height: 48,
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.teal.shade700,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: isSubmitting
+                        ? null
+                        : () async {
+                            if (noKkCtrl.text.length != 16 ||
+                                nikKepalaCtrl.text.length != 16 ||
+                                namaKepalaCtrl.text.isEmpty ||
+                                tglLahirCtrl.text.isEmpty ||
+                                alamatCtrl.text.isEmpty) {
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                const SnackBar(content: Text('Pastikan No. KK (16 digit), NIK (16 digit), Nama, Tgl Lahir & Alamat terisi!')),
+                              );
+                              return;
+                            }
+
+                            setModalState(() => isSubmitting = true);
+                            try {
+                              final res = await ApiClient.dio.post('/kk', data: {
+                                'no_kk': noKkCtrl.text.trim(),
+                                'kepala_keluarga': namaKepalaCtrl.text.trim(),
+                                'nik': nikKepalaCtrl.text.trim(),
+                                'jenis_kelamin': jenisKelamin,
+                                'tanggal_lahir': tglLahirCtrl.text,
+                                'status_hunian': statusHunian,
+                                'blok_nomor': blokCtrl.text.trim(),
+                                'alamat_rumah': alamatCtrl.text.trim(),
+                                'no_hp': noHpCtrl.text.trim().isEmpty ? null : noHpCtrl.text.trim(),
+Gunakan kode dengan hati-hati.
+});
+if (!mounted) return;
+Navigator.pop(ctx);
+ScaffoldMessenger.of(context).showSnackBar(
+SnackBar(
+content: Text('KK tersimpan! Password awal warga: ${res.data['default_password']}'),
+duration: const Duration(seconds: 5),
+),
+);
+_fetchDataWarga();
+} on DioException catch (e) {
+setModalState(() => isSubmitting = false);
+final msg = e.response?.data['message'] ?? 'Gagal menyimpan data KK';
+ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(msg)));
+}
+},
+child: isSubmitting
+? const CircularProgressIndicator(color: Colors.white)
+: const Text('SIMPAN KARTU KELUARGA', style: TextStyle(fontWeight: FontWeight.bold)),
+),
+),
+],
+),
+),
+),
+),
+);
+}
+// =========================================================================
+// 2. DIALOG FORM TAMBAH ANGGOTA KELUARGA BARU KE DALAM KK TERPILIH
+// =========================================================================
+void _showFormTambahAnggota(int kkId, String kepalaKeluarga) {
+final nikCtrl = TextEditingController();
+final namaCtrl = TextEditingController();
+final tglLahirCtrl = TextEditingController();
+final noHpCtrl = TextEditingController();
+String jenisKelamin = 'P';
+String hubungan = 'Istri';
+bool buatAkunLogin = false;
+bool isSubmitting = false;
+showModalBottomSheet(
+context: context,
+isScrollControlled: true,
+shape: const RoundedRectangleBorder(
+borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+),
+builder: (ctx) => StatefulBuilder(
+builder: (ctx, setModalState) => Padding(
+padding: EdgeInsets.only(
+bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+left: 20,
+right: 20,
+top: 20,
+),
+child: SingleChildScrollView(
+child: Column(
+mainAxisSize: MainAxisSize.min,
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+Text(
+'Tambah Anggota Keluarga',
+style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+),
+Text('KK: $kepalaKeluarga', style: TextStyle(color: Colors.teal.shade700)),
+const SizedBox(height: 16),
+TextField(
+controller: nikCtrl,
+keyboardType: TextInputType.number,
+maxLength: 16,
+decoration: const InputDecoration(
+labelText: 'NIK Anggota Keluarga (16 Digit)',
+border: OutlineInputBorder(),
+counterText: '',
+),
+),
+const SizedBox(height: 12),
+TextField(
+controller: namaCtrl,
+textCapitalization: TextCapitalization.words,
+decoration: const InputDecoration(
+labelText: 'Nama Lengkap',
+border: OutlineInputBorder(),
+),
+),
+const SizedBox(height: 12),
+Row(
+children: [
+Expanded(
+child: DropdownButtonFormField(
+value: hubungan,
+decoration: const InputDecoration(labelText: 'Hubungan', border: OutlineInputBorder()),
+items: ['Istri', 'Anak', 'Orang Tua', 'Famili Lain']
+.map((e) => DropdownMenuItem(value: e, child: Text(e)))
+.toList(),
+onChanged: (val) => setModalState(() => hubungan = val!),
+),
+),
+const SizedBox(width: 10),
+Expanded(
+child: DropdownButtonFormField(
+value: jenisKelamin,
+decoration: const InputDecoration(labelText: 'Jenis Kelamin', border: OutlineInputBorder()),
+items: const [
+DropdownMenuItem(value: 'L', child: Text('Laki-laki')),
+DropdownMenuItem(value: 'P', child: Text('Perempuan')),
+],
+onChanged: (val) => setModalState(() => jenisKelamin = val!),
+),
+),
+],
+),
+const SizedBox(height: 12),
+TextField(
+controller: tglLahirCtrl,
+readOnly: true,
+decoration: const InputDecoration(
+labelText: 'Tanggal Lahir',
+suffixIcon: Icon(Icons.calendar_today, size: 18),
+border: OutlineInputBorder(),
+),
+onTap: () async {
+final picked = await showDatePicker(
+context: ctx,
+initialDate: DateTime(2000, 1, 1),
+firstDate: DateTime(1930),
+lastDate: DateTime.now(),
+);
+if (picked != null) {
+setModalState(() {
+tglLahirCtrl.text = picked.toIso8601String().split('T').first;
+});
+}
+},
+),
+const SizedBox(height: 12),
+TextField(
+controller: noHpCtrl,
+keyboardType: TextInputType.phone,
+decoration: const InputDecoration(
+labelText: 'No. HP (Opsional)',
+border: OutlineInputBorder(),
+),
+),
+CheckboxListTile(
+contentPadding: EdgeInsets.zero,
+title: const Text('Aktifkan akun login aplikasi untuk anggota ini'),
+subtitle: const Text('Password default = 6 digit terakhir NIK', style: TextStyle(fontSize: 12)),
+value: buatAkunLogin,
+onChanged: (val) => setModalState(() => buatAkunLogin = val ?? false),
+),
+const SizedBox(height: 12),
+SizedBox(
+width: double.infinity,
+height: 48,
+child: ElevatedButton(
+style: ElevatedButton.styleFrom(
+backgroundColor: Colors.teal.shade700,
+foregroundColor: Colors.white,
+),
+onPressed: isSubmitting
+? null
+: () async {
+if (nikCtrl.text.length != 16 || namaCtrl.text.isEmpty || tglLahirCtrl.text.isEmpty) {
+ScaffoldMessenger.of(ctx).showSnackBar(
+const SnackBar(content: Text('NIK (16 digit), Nama, dan Tanggal Lahir wajib diisi!')),
+);
+return;
+}
+setModalState(() => isSubmitting = true);
+try {
+await ApiClient.dio.post('/kk/$kkId/anggota', data: {
+'nik': nikCtrl.text.trim(),
+'nama_lengkap': namaCtrl.text.trim(),
+'jenis_kelamin': jenisKelamin,
+'tanggal_lahir': tglLahirCtrl.text,
+'hubungan_keluarga': hubungan,
+'no_hp': noHpCtrl.text.trim().isEmpty ? null : noHpCtrl.text.trim(),
+'buat_akun_login': buatAkunLogin,
+});
+if (!mounted) return;
+Navigator.pop(ctx);
+ScaffoldMessenger.of(context).showSnackBar(
+const SnackBar(content: Text('Anggota keluarga berhasil ditambahkan')),
+);
+_fetchDataWarga();
+} on DioException catch (e) {
+setModalState(() => isSubmitting = false);
+final msg = e.response?.data['message'] ?? 'Gagal menambah anggota keluarga';
+ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(msg)));
+}
+},
+child: isSubmitting
+? const CircularProgressIndicator(color: Colors.white)
+: const Text('SIMPAN ANGGOTA KELUARGA', style: TextStyle(fontWeight: FontWeight.bold)),
+),
+),
+],
+),
+),
+),
+),
+);
+}
+// =========================================================================
+// 3. TAMPILAN UTAMA: REKAP DEMOGRAFI + PENCARIAN + DAFTAR KARTU KELUARGA
+// =========================================================================
+@override
+Widget build(BuildContext context) {
+return Scaffold(
+appBar: AppBar(
+title: const Text('Data Warga & Kartu Keluarga'),
+backgroundColor: Colors.teal.shade700,
+foregroundColor: Colors.white,
+),
+floatingActionButton: FloatingActionButton.extended(
+backgroundColor: Colors.teal.shade700,
+foregroundColor: Colors.white,
+onPressed: _showFormTambahKk,
+icon: const Icon(Icons.group_add),
+label: const Text('Tambah KK Baru'),
+),
+body: Column(
+children: [
+// Kartu Statistik Demografi RT
+Container(
+padding: const EdgeInsets.all(14),
+color: Colors.teal.shade50,
+child: Row(
+mainAxisAlignment: MainAxisAlignment.spaceAround,
+children: [
+_statItem('KK Aktif', '${_statistik['total_kk_aktif'] ?? 0}', Icons.home),
+_statItem('Total Jiwa', '${_statistik['total_warga'] ?? 0}', Icons.people),
+_statItem('Laki-laki', '${_statistik['laki_laki'] ?? 0}', Icons.male),
+_statItem('Perempuan', '${_statistik['perempuan'] ?? 0}', Icons.female),
+],
+),
+),
+// Kolom Pencarian Nama / No KK / Blok
+Padding(
+padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+child: TextField(
+controller: _searchCtrl,
+decoration: InputDecoration(
+hintText: 'Cari nama kepala keluarga, No. KK, atau blok...',
+prefixIcon: const Icon(Icons.search),
+suffixIcon: _searchCtrl.text.isNotEmpty
+? IconButton(
+icon: const Icon(Icons.clear),
+onPressed: () {
+_searchCtrl.clear();
+_fetchDataWarga();
+},
+)
+: null,
+border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+contentPadding: const EdgeInsets.symmetric(vertical: 0),
+),
+onSubmitted: (val) => _fetchDataWarga(val),
+),
+),
+// Daftar Kartu Keluarga (Expandable untuk lihat daftar anggota)
+Expanded(
+child: _isLoading
+? const Center(child: CircularProgressIndicator())
+: RefreshIndicator(
+onRefresh: () => _fetchDataWarga(_searchCtrl.text),
+child: _daftarKk.isEmpty
+? const Center(child: Text('Belum ada data Kartu Keluarga'))
+: ListView.builder(
+padding: const EdgeInsets.fromLTRB(16, 4, 16, 80),
+itemCount: _daftarKk.length,
+itemBuilder: (context, index) {
+final kk = _daftarKk[index];
+final List anggota = kk['anggota'] ?? [];
+return Card(
+margin: const EdgeInsets.only(bottom: 10),
+shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+child: ExpansionTile(
+leading: CircleAvatar(
+backgroundColor: Colors.teal.shade100,
+child: Text(
+kk['blok_nomor'] ?? 'RT',
+style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.teal.shade900),
+),
+),
+title: Text(
+kk['kepala_keluarga'],
+style: const TextStyle(fontWeight: FontWeight.bold),
+),
+subtitle: Text(
+'No. KK: ${kk['no_kk']}\n${kk['alamat_rumah']} • ${kk['status_hunian']} (${anggota.length} Jiwa)',
+style: const TextStyle(fontSize: 12),
+),
+isThreeLine: true,
+children: [
+const Divider(height: 1),
+...anggota.map((w) => ListTile(
+dense: true,
+leading: Icon(
+w['jenis_kelamin'] == 'L' ? Icons.man : Icons.woman,
+color: w['jenis_kelamin'] == 'L' ? Colors.blue : Colors.pink,
+),
+title: Text(w['nama_lengkap'], style: const TextStyle(fontWeight: FontWeight.w600)),
+subtitle: Text('NIK: ${w['nik']} • ${w['hubungan_keluarga']}'),
+)),
+Padding(
+padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+child: SizedBox(
+width: double.infinity,
+child: OutlinedButton.icon(
+onPressed: () => _showFormTambahAnggota(kk['id'], kk['kepala_keluarga']),
+icon: const Icon(Icons.person_add, size: 18),
+label: const Text('Tambah Anggota Keluarga Ini'),
+),
+),
+),
+],
+),
+);
+},
+),
+),
+),
+],
+),
+);
+}
+Widget _statItem(String label, String value, IconData icon) {
+return Column(
+children: [
+Icon(icon, color: Colors.teal.shade700, size: 22),
+const SizedBox(height: 4),
+Text(value, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+Text(label, style: const TextStyle(fontSize: 11, color: Colors.black54)),
+],
+);
+}
+}
+---
+
+### 2. Hubungkan ke `DashboardScreen`
+
+Pada file `lib/screens/dashboard_screen.dart` yang sudah kita buat sebelumnya, impor `data_warga_screen.dart` lalu arahkan aksi `onTap` pada kartu menu **Data Warga & Kartu Keluarga** ke halaman ini:
+
+```dart
+import 'data_warga_screen.dart'; // Tambahkan di bagian atas file dashboard_screen.dart
+
+// Di dalam bagian Administrasi Pengurus RT:
+onTap: () => Navigator.push(
+  context,
+  MaterialPageRoute(builder: (_) => const DataWargaScreen()),
+),
+
+Langkah Pengembangan Selanjutnya
+Untuk melengkapi sisa layar aplikasi agar 100% siap digunakan oleh warga dan pengurus RT, bagian mana yang ingin Anda buatkan selanjutnya?
+Halaman Keuangan & Iuran RT (Flutter): Menampilkan transparansi saldo kas RT, daftar tagihan bulanan warga, unggah foto bukti transfer, dan tombol konfirmasi lunas untuk bendahara.
+Database Seeder Laravel (DatabaseSeeder.php): Membuat akun awal Ketua RT beserta contoh data KK/warga agar Anda bisa langsung login dan menguji seluruh alur aplikasi.
+
+Berikut adalah kode lengkap DatabaseSeeder.php untuk Laravel yang berisi akun awal Ketua RT, Bendahara, contoh data Kartu Keluarga (KK) beserta anggota keluarganya, serta simulasi data awal Kas RT dan Iuran Bulanan. Dengan seeder ini, Anda bisa langsung menguji fitur login, persetujuan surat pengantar PDF + QR Code, hingga manajemen iuran di aplikasi Flutter.
+
+1. Kode database/seeders/DatabaseSeeder.php
+Salin dan timpa isi file database/seeders/DatabaseSeeder.php pada proyek Laravel Anda dengan kode berikut:
+php
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\IuranWarga;
+use App\Models\KartuKeluarga;
+use App\Models\KasRt;
+use App\Models\Pengumuman;
+use App\Models\SuratPengantar;
+use App\Models\Warga;
+use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\Hash;
+
+class DatabaseSeeder extends Seeder
+{
+    public function run(): void
+    {
+        // =====================================================================
+        // 1. KARTU KELUARGA 1: AKUN KETUA RT (Untuk Pengujian Login Admin/RT)
+        // =====================================================================
+        $kkKetuaRt = KartuKeluarga::create([
+            'no_kk'           => '3510160101800001',
+            'kepala_keluarga' => 'Rudi Setiadi',
+            'alamat_rumah'    => 'Jl. Lingkungan RT 001 RW 005, Kelurahan Singotrunan',
+            'blok_nomor'      => 'Blok A-01',
+            'status_hunian'   => 'Tetap',
+            'status_aktif'    => true,
+        ]);
+
+        // Akun Login Ketua RT
+        $ketuaRt = Warga::create([
+            'kk_id'             => $kkKetuaRt->id,
+            'nik'               => '3510161505820001',
+            'nama_lengkap'      => 'Rudi Setiadi',
+            'jenis_kelamin'     => 'L',
+            'tanggal_lahir'     => '1982-05-15',
+            'hubungan_keluarga' => 'Kepala Keluarga',
+            'no_hp'             => '081234567890',
+            'password'          => Hash::make('rt123456'),
+            'role'              => 'ketua_rt',
+        ]);
+
+        // Anggota Keluarga Ketua RT (Istri)
+        Warga::create([
+            'kk_id'             => $kkKetuaRt->id,
+            'nik'               => '3510165008850002',
+            'nama_lengkap'      => 'Siti Aminah',
+            'jenis_kelamin'     => 'P',
+            'tanggal_lahir'     => '1985-08-10',
+            'hubungan_keluarga' => 'Istri',
+            'no_hp'             => null,
+            'password'          => null,
+            'role'              => 'warga',
+        ]);
+
+        // =====================================================================
+        // 2. KARTU KELUARGA 2: AKUN WARGA BIASA (Untuk Pengujian Login Warga)
+        // =====================================================================
+        $kkWarga1 = KartuKeluarga::create([
+            'no_kk'           => '3510160202900002',
+            'kepala_keluarga' => 'Budi Santoso',
+            'alamat_rumah'    => 'Jl. Lingkungan RT 001 RW 005, Kelurahan Singotrunan',
+            'blok_nomor'      => 'Blok A-02',
+            'status_hunian'   => 'Tetap',
+            'status_aktif'    => true,
+        ]);
+
+        // Akun Login Warga Biasa
+        $wargaBudi = Warga::create([
+            'kk_id'             => $kkWarga1->id,
+            'nik'               => '3510162003900003',
+            'nama_lengkap'      => 'Budi Santoso',
+            'jenis_kelamin'     => 'L',
+            'tanggal_lahir'     => '1990-03-20',
+            'hubungan_keluarga' => 'Kepala Keluarga',
+            'no_hp'             => '082233445566',
+            'password'          => Hash::make('warga123'),
+            'role'              => 'warga',
+        ]);
+
+        // Anggota Keluarga Budi (Istri & Anak)
+        Warga::create([
+            'kk_id'             => $kkWarga1->id,
+            'nik'               => '3510166207920004',
+            'nama_lengkap'      => 'Dewi Lestari',
+            'jenis_kelamin'     => 'P',
+            'tanggal_lahir'     => '1992-07-22',
+            'hubungan_keluarga' => 'Istri',
+            'role'              => 'warga',
+        ]);
+
+        Warga::create([
+            'kk_id'             => $kkWarga1->id,
+            'nik'               => '3510161011180005',
+            'nama_lengkap'      => 'Arka Pratama Santoso',
+            'jenis_kelamin'     => 'L',
+            'tanggal_lahir'     => '2018-11-10',
+            'hubungan_keluarga' => 'Anak',
+            'role'              => 'warga',
+        ]);
+
+        // =====================================================================
+        // 3. KARTU KELUARGA 3: AKUN PENGURUS / BENDAHARA RT (Warga Kontrak)
+        // =====================================================================
+        $kkPengurus = KartuKeluarga::create([
+            'no_kk'           => '3510160303880003',
+            'kepala_keluarga' => 'Hendra Wijaya',
+            'alamat_rumah'    => 'Jl. Lingkungan RT 001 RW 005, Kelurahan Singotrunan',
+            'blok_nomor'      => 'Blok B-01',
+            'status_hunian'   => 'Kontrak',
+            'status_aktif'    => true,
+        ]);
+
+        $bendahara = Warga::create([
+            'kk_id'             => $kkPengurus->id,
+            'nik'               => '3510160509880006',
+            'nama_lengkap'      => 'Hendra Wijaya',
+            'jenis_kelamin'     => 'L',
+            'tanggal_lahir'     => '1988-09-05',
+            'hubungan_keluarga' => 'Kepala Keluarga',
+            'no_hp'             => '085711223344',
+            'password'          => Hash::make('pengurus123'),
+            'role'              => 'pengurus',
+        ]);
+
+        // =====================================================================
+        // 4. CONTOH DATA AWAL: SURAT PENGANTAR, KAS RT, IURAN & PENGUMUMAN
+        // =====================================================================
+        // Contoh 1 pengajuan surat berstatus 'Menunggu' dari Budi Santoso
+        SuratPengantar::create([
+            'warga_id'    => $wargaBudi->id,
+            'jenis_surat' => 'Pengantar KTP / KK',
+            'keperluan'   => 'Perubahan elemen data pekerjaan pada Kartu Keluarga di Disdukcapil',
+            'status'      => 'Menunggu',
+        ]);
+
+        // Saldo Kas Awal RT
+        $kasAwal = KasRt::create([
+            'jenis_transaksi'   => 'Masuk',
+            'kategori'          => 'Saldo Awal Kas',
+            'nominal'           => 1500000,
+            'keterangan'        => 'Saldo kas awal kepengurusan RT 001',
+            'dicatat_oleh'      => $bendahara->id,
+            'tanggal_transaksi' => now()->subDays(10)->toDateString(),
+        ]);
+
+        // Tagihan Iuran Bulan Berjalan untuk masing-masing KK
+        $bulan = now()->month;
+        $tahun = now()->year;
+
+        // KK Ketua RT sudah Lunas
+        IuranWarga::create([
+            'kk_id'        => $kkKetuaRt->id,
+            'bulan'        => $bulan,
+            'tahun'        => $tahun,
+            'nominal'      => 25000,
+            'status_bayar' => 'Lunas',
+            'kas_id'       => $kasAwal->id,
+        ]);
+
+        // KK Budi Santoso Belum Bayar (untuk tes unggah bukti bayar di HP)
+        IuranWarga::create([
+            'kk_id'        => $kkWarga1->id,
+            'bulan'        => $bulan,
+            'tahun'        => $tahun,
+            'nominal'      => 25000,
+            'status_bayar' => 'Belum Bayar',
+        ]);
+
+        // Pengumuman Perdana RT
+        Pengumuman::create([
+            'judul'       => 'Kerja Bakti Rutin Minggu Pagi',
+            'isi'         => 'Diharapkan kehadiran seluruh warga RT 001 pada hari Minggu pukul 07.00 WIB untuk kerja bakti pembersihan saluran air lingkungan.',
+            'kategori'    => 'Kerja Bakti',
+            'dibuat_oleh' => $ketuaRt->id,
+        ]);
+    }
+}
+Gunakan kode dengan hati-hati.
+
+2. Menjalankan Seeder di Terminal Laravel
+Jalankan perintah berikut untuk mereset tabel (opsional jika ingin database bersih) sekaligus mengisi data awal di atas ke PostgreSQL:
+bash
+php artisan migrate:fresh --seed
+Gunakan kode dengan hati-hati.
+
+3. Kredensial Akun Pengujian Aplikasi Mobile
+Setelah perintah di atas selesai, gunakan akun berikut untuk menguji perbedaan tampilan dan hak akses di aplikasi Flutter:
+Peran (Role)	Nama Lengkap	Login (NIK / No. HP)	Password	Akses Pengujian
+Ketua RT	Rudi Setiadi	081234567890 (atau 3510161505820001)	rt123456	Setujui surat pengantar Budi Santoso -> Generate PDF + QR Code, Tambah KK/Warga baru.
+Warga Biasa	Budi Santoso	082233445566 (atau 3510162003900003)	warga123	Ajukan surat pengantar baru, Unduh PDF surat yang sudah disetujui, Unggah bukti bayar iuran.
+Pengurus / Bendahara	Hendra Wijaya	085711223344 (atau 3510160509880006)	pengurus123	Verifikasi lunas pembayaran iuran warga & catat pengeluaran kas RT.
+
+Langkah Pengembangan Selanjutnya
+Beri tahu saya bagian terakhir yang ingin Anda lengkapi sekarang:
+Halaman Keuangan & Iuran RT (Flutter): Membuat layar transparansi kas RT, unggah bukti bayar iuran untuk warga, dan tombol konfirmasi lunas untuk bendahara/RT.
+Halaman Pengumuman & Aduan Warga (Flutter): Membuat tampilan papan pengumuman RT serta formulir kirim pengaduan warga lengkap dengan lampiran foto.
+
+Berikut adalah kode lengkap halaman Papan Pengumuman & Aduan Warga (lib/screens/info_aduan_screen.dart) untuk Flutter beserta pembaruan kecil pada Controller Laravel (InfoAduanController.php).
+Halaman ini menggunakan tampilan 2 Tab (Pengumuman RT dan Aduan Warga) sehingga warga dapat membaca informasi resmi lingkungan sekaligus melaporkan keluhan (seperti lampu jalan mati atau saluran tersumbat) lengkap dengan lampiran foto dari kamera/galeri HP.
+
+1. Pelengkap Endpoint Daftar & Tanggapan Aduan (app/Http/Controllers/Api/InfoAduanController.php)
+Tambahkan method listAduan dan tanggapiAduan ke InfoAduanController.php agar warga dapat memantau status laporannya dan Ketua RT dapat membalas/menandai laporan selesai langsung dari aplikasi:
+php
+// Tambahkan method ini di dalam app/Http/Controllers/Api/InfoAduanController.php
+
+public function listAduan(Request $request)
+{
+    $user = $request->user();
+    $query = AduanWarga::with('warga:id,nama_lengkap,nik')->latest();
+
+    // Warga melihat aduannya sendiri, Pengurus/RT melihat semua aduan warga
+    if ($user->role === 'warga') {
+        $query->where('warga_id', $user->id);
+    }
+
+    return response()->json(['data' => $query->get()]);
+}
+
+public function tanggapiAduan(Request $request, $id)
+{
+    $aduan = AduanWarga::findOrFail($id);
+
+    $validated = $request->validate([
+        'status'       => 'required|in:Baru,Diproses,Selesai',
+        'tanggapan_rt' => 'required|string'
+    ]);
+
+    $aduan->update($validated);
+
+    return response()->json([
+        'message' => 'Tanggapan RT berhasil disimpan',
+        'data'    => $aduan
+    ]);
+}
+Gunakan kode dengan hati-hati.
+Jangan lupa daftarkan dua rute baru tersebut di routes/api.php (di dalam grup auth:sanctum):
+php
+Route::get('/aduan', [InfoAduanController::class, 'listAduan']);
+Route::put('/aduan/{id}/tanggapi', [InfoAduanController::class, 'tanggapiAduan']);
+Gunakan kode dengan hati-hati.
+
+2. Kode Halaman Flutter (lib/screens/info_aduan_screen.dart)
+Pastikan paket image_picker sudah terpasang di pubspec.yaml (seperti pada langkah sebelumnya), lalu simpan kode berikut di lib/screens/info_aduan_screen.dart:
+dart
+import 'dart:io';
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import '../core/api_client.dart';
+
+class InfoAduanScreen extends StatefulWidget {
+  final bool isPengurus;
+  final int initialTab; // 0 = Pengumuman, 1 = Aduan Warga
+
+  const InfoAduanScreen({
+    super.key,
+    required this.isPengurus,
+    this.initialTab = 0,
+  });
+
+  @override
+  State<InfoAduanScreen> createState() => _InfoAduanScreenState();
+}
+
+class _InfoAduanScreenState extends State<InfoAduanScreen> with SingleTickerProviderStateMixin {
+  late TabController _tabController;
+  List<dynamic> _daftarPengumuman = [];
+  List<dynamic> _daftarAduan = [];
+  bool _isLoading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(length: 2, vsync: this, initialIndex: widget.initialTab);
+    _tabController.addListener(() => setState(() {})); // Update tombol FAB saat tab berpindah
+    _fetchSemuaData();
+  }
+
+  Future<void> _fetchSemuaData() async {
+    setState(() => _isLoading = true);
+    try {
+      final resInfo = await ApiClient.dio.get('/pengumuman');
+      final resAduan = await ApiClient.dio.get('/aduan');
+      setState(() {
+        _daftarPengumuman = resInfo.data['data'] ?? [];
+        _daftarAduan = resAduan.data['data'] ?? [];
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gagal memuat pengumuman & aduan')),
+      );
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  // =========================================================================
+  // 1. FORM BUAT PENGUMUMAN BARU (KHUSUS KETUA RT / PENGURUS)
+  // =========================================================================
+  void _showFormPengumuman() {
+    final judulCtrl = TextEditingController();
+    final isiCtrl = TextEditingController();
+    String kategori = 'Info Umum';
+    bool isSubmitting = false;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+            left: 20,
+            right: 20,
+            top: 20,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Terbitkan Pengumuman RT', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String>(
+                value: kategori,
+                decoration: const InputDecoration(labelText: 'Kategori', border: OutlineInputBorder()),
+                items: ['Info Umum', 'Kerja Bakti', 'Rapat RT', 'Darurat']
+                    .map((e) => DropdownMenuItem(value: e, child: Text(e)))
+                    .toList(),
+                onChanged: (val) => setModalState(() => kategori = val!),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: judulCtrl,
+                decoration: const InputDecoration(labelText: 'Judul Pengumuman', border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: isiCtrl,
+                maxLines: 4,
+                decoration: const InputDecoration(labelText: 'Isi Pengumuman', border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                height: 46,
+                child: ElevatedButton(
+                  style: ElevatedButton.styleFrom(backgroundColor: Colors.teal.shade700, foregroundColor: Colors.white),
+                  onPressed: isSubmitting
+                      ? null
+                      : () async {
+                          if (judulCtrl.text.isEmpty || isiCtrl.text.isEmpty) return;
+                          setModalState(() => isSubmitting = true);
+                          try {
+                            await ApiClient.dio.post('/pengumuman', data: {
+                              'judul': judulCtrl.text.trim(),
+                              'isi': isiCtrl.text.trim(),
+                              'kategori': kategori,
+                            });
+                            if (!mounted) return;
+                            Navigator.pop(ctx);
+                            _fetchSemuaData();
+                          } catch (e) {
+                            setModalState(() => isSubmitting = false);
+                          }
+                        },
+                  child: const Text('TERBITKAN PENGUMUMAN', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // =========================================================================
+  // 2. FORM KIRIM PENGADUAN WARGA + LAMPIRAN FOTO (KAMERA / GALERI)
+  // =========================================================================
+  void _showFormAduan() {
+    final judulCtrl = TextEditingController();
+    final deskripsiCtrl = TextEditingController();
+    File? fotoBukti;
+    bool isSubmitting = false;
+    final picker = ImagePicker();
+
+    Future<void> pilihFoto(ImageSource source, StateSetter setModalState) async {
+      final picked = await picker.pickImage(source: source, imageQuality: 70);
+      if (picked != null) {
+        setModalState(() => fotoBukti = File(picked.path));
+      }
+    }
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+            left: 20,
+            right: 20,
+            top: 20,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Kirim Laporan / Aduan Warga', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: judulCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Judul Laporan',
+                    hintText: 'Misal: Lampu PJU depan Blok A-05 mati',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: deskripsiCtrl,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: 'Detail Keluhan & Lokasi',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+
+                // Tombol Ambil Foto Kamera / Galeri
+                const Text('Lampiran Foto Bukti (Opsional)', style: TextStyle(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () => pilihFoto(ImageSource.camera, setModalState),
+                      icon: const Icon(Icons.camera_alt),
+                      label: const Text('Kamera'),
+                    ),
+                    const SizedBox(width: 10),
+                    OutlinedButton.icon(
+                      onPressed: () => pilihFoto(ImageSource.gallery, setModalState),
+                      icon: const Icon(Icons.photo_library),
+                      label: const Text('Galeri'),
+                    ),
+                  ],
+                ),
+
+                // Preview Foto Terpilih
+                if (fotoBukti != null) ...[
+                  const SizedBox(height: 10),
+                  Stack(
+                    alignment: Alignment.topRight,
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: Image.file(fotoBukti!, height: 140, width: double.infinity, fit: BoxFit.cover),
+                      ),
+                      IconButton(
+                        icon: const CircleAvatar(
+                          backgroundColor: Colors.black54,
+                          radius: 14,
+                          child: Icon(Icons.close, size: 16, color: Colors.white),
+                        ),
+                        onPressed: () => setModalState(() => fotoBukti = null),
+                      ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 16),
+
+                // Tombol Kirim Multipart FormData ke Laravel
+                SizedBox(
+                  width: double.infinity,
+                  height: 48,
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(backgroundColor: Colors.red.shade700, foregroundColor: Colors.white),
+                    onPressed: isSubmitting
+                        ? null
+                        : () async {
+                            if (judulCtrl.text.isEmpty || deskripsiCtrl.text.isEmpty) {
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                const SnackBar(content: Text('Judul dan detail keluhan wajib diisi')),
+                              );
+                              return;
+Gunakan kode dengan hati-hati.
+}
+setModalState(() => isSubmitting = true);
+try {
+final formData = FormData.fromMap({
+'judul': judulCtrl.text.trim(),
+'deskripsi': deskripsiCtrl.text.trim(),
+if (fotoBukti != null)
+'foto_bukti': await MultipartFile.fromFile(
+fotoBukti!.path,
+filename: fotoBukti!.path.split('/').last,
+),
+});
+await ApiClient.dio.post('/aduan', data: formData);
+if (!mounted) return;
+Navigator.pop(ctx);
+ScaffoldMessenger.of(context).showSnackBar(
+const SnackBar(content: Text('Laporan aduan berhasil dikirim ke Pengurus RT')),
+);
+_fetchSemuaData();
+} catch (e) {
+setModalState(() => isSubmitting = false);
+ScaffoldMessenger.of(ctx).showSnackBar(
+const SnackBar(content: Text('Gagal mengirim aduan')),
+);
+}
+},
+child: isSubmitting
+? const CircularProgressIndicator(color: Colors.white)
+: const Text('KIRIM LAPORAN ADUAN', style: TextStyle(fontWeight: FontWeight.bold)),
+),
+),
+],
+),
+),
+),
+),
+);
+}
+// =========================================================================
+// 3. DIALOG TANGGAPAN KETUA RT TERHADAP ADUAN WARGA
+// =========================================================================
+void _showDialogTanggapi(Map<String, dynamic> aduan) {
+final tanggapanCtrl = TextEditingController(text: aduan['tanggapan_rt'] ?? '');
+String status = aduan['status'] ?? 'Diproses';
+showDialog(
+context: context,
+builder: (ctx) => StatefulBuilder(
+builder: (ctx, setDialogState) => AlertDialog(
+title: const Text('Tindak Lanjut Aduan'),
+content: Column(
+mainAxisSize: MainAxisSize.min,
+children: [
+DropdownButtonFormField(
+value: status,
+decoration: const InputDecoration(labelText: 'Status Penanganan', border: OutlineInputBorder()),
+items: ['Baru', 'Diproses', 'Selesai']
+.map((e) => DropdownMenuItem(value: e, child: Text(e)))
+.toList(),
+onChanged: (val) => setDialogState(() => status = val!),
+),
+const SizedBox(height: 12),
+TextField(
+controller: tanggapanCtrl,
+maxLines: 3,
+decoration: const InputDecoration(
+labelText: 'Tanggapan / Keterangan RT',
+border: OutlineInputBorder(),
+),
+),
+],
+),
+actions: [
+TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Batal')),
+ElevatedButton(
+onPressed: () async {
+if (tanggapanCtrl.text.isEmpty) return;
+Navigator.pop(ctx);
+await ApiClient.dio.put('/aduan/${aduan['id']}/tanggapi', data: {
+'status': status,
+'tanggapan_rt': tanggapanCtrl.text.trim(),
+});
+_fetchSemuaData();
+},
+child: const Text('Simpan'),
+),
+],
+),
+),
+);
+}
+@override
+Widget build(BuildContext context) {
+final rootDomain = ApiClient.baseUrl.replaceAll('/api', '');
+return Scaffold(
+appBar: AppBar(
+title: const Text('Info & Aduan Warga'),
+backgroundColor: Colors.teal.shade700,
+foregroundColor: Colors.white,
+bottom: TabBar(
+controller: _tabController,
+indicatorColor: Colors.amber,
+labelColor: Colors.white,
+unselectedLabelColor: Colors.white70,
+tabs: const [
+Tab(icon: Icon(Icons.campaign), text: 'Papan Pengumuman'),
+Tab(icon: Icon(Icons.report_problem), text: 'Aduan Warga'),
+],
+),
+),
+floatingActionButton: _tabController.index == 0
+? (widget.isPengurus
+? FloatingActionButton.extended(
+backgroundColor: Colors.teal.shade700,
+foregroundColor: Colors.white,
+onPressed: _showFormPengumuman,
+icon: const Icon(Icons.add_alert),
+label: const Text('Buat Pengumuman'),
+)
+: null)
+: FloatingActionButton.extended(
+backgroundColor: Colors.red.shade700,
+foregroundColor: Colors.white,
+onPressed: _showFormAduan,
+icon: const Icon(Icons.edit_note),
+label: const Text('Tulis Aduan'),
+),
+body: _isLoading
+? const Center(child: CircularProgressIndicator())
+: TabBarView(
+controller: _tabController,
+children: [
+// TAB 1: DAFTAR PENGUMUMAN RT
+RefreshIndicator(
+onRefresh: _fetchSemuaData,
+child: ListView.builder(
+padding: const EdgeInsets.all(16),
+itemCount: _daftarPengumuman.length,
+itemBuilder: (context, index) {
+final info = _daftarPengumuman[index];
+return Card(
+margin: const EdgeInsets.only(bottom: 12),
+child: Padding(
+padding: const EdgeInsets.all(14),
+child: Column(
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+Chip(
+label: Text(info['kategori'], style: const TextStyle(fontSize: 11)),
+backgroundColor: info['kategori'] == 'Darurat'
+? Colors.red.shade100
+: Colors.orange.shade100,
+visualDensity: VisualDensity.compact,
+),
+const SizedBox(height: 6),
+Text(info['judul'], style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+const SizedBox(height: 6),
+Text(info['isi']),
+],
+),
+),
+);
+},
+),
+),
+// TAB 2: DAFTAR ADUAN WARGA
+RefreshIndicator(
+onRefresh: _fetchSemuaData,
+child: ListView.builder(
+padding: const EdgeInsets.all(16),
+itemCount: _daftarAduan.length,
+itemBuilder: (context, index) {
+final aduan = _daftarAduan[index];
+final fotoUrl = aduan['foto_bukti_url'];
+return Card(
+margin: const EdgeInsets.only(bottom: 12),
+child: Padding(
+padding: const EdgeInsets.all(14),
+child: Column(
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+Row(
+mainAxisAlignment: MainAxisAlignment.spaceBetween,
+children: [
+Expanded(
+child: Text(aduan['judul'],
+style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+),
+Chip(
+label: Text(aduan['status'], style: const TextStyle(fontSize: 11)),
+backgroundColor: aduan['status'] == 'Selesai'
+? Colors.green.shade100
+: Colors.amber.shade100,
+),
+],
+),
+if (widget.isPengurus && aduan['warga'] != null)
+Text('Pelapor: ${aduan['warga']['nama_lengkap']}',
+style: const TextStyle(fontSize: 12, color: Colors.grey)),
+const SizedBox(height: 6),
+Text(aduan['deskripsi']),
+if (fotoUrl != null) ...[
+const SizedBox(height: 10),
+ClipRRect(
+borderRadius: BorderRadius.circular(8),
+child: Image.network(
+'$rootDomain/storage/$fotoUrl',
+height: 160,
+width: double.infinity,
+fit: BoxFit.cover,
+errorBuilder: (_, __, ___) => const Text('[Foto lampiran]'),
+),
+),
+],
+if (aduan['tanggapan_rt'] != null) ...[
+const Divider(),
+Container(
+width: double.infinity,
+padding: const EdgeInsets.all(10),
+decoration: BoxDecoration(
+color: Colors.teal.shade50,
+borderRadius: BorderRadius.circular(8),
+),
+child: Text('Tanggapan RT: ${aduan['tanggapan_rt']}',
+style: TextStyle(color: Colors.teal.shade900, fontSize: 13)),
+),
+],
+if (widget.isPengurus) ...[
+const SizedBox(height: 8),
+Align(
+alignment: Alignment.centerRight,
+child: TextButton.icon(
+onPressed: () => _showDialogTanggapi(aduan),
+icon: const Icon(Icons.reply, size: 18),
+label: const Text('Tanggapi / Ubah Status'),
+),
+),
+],
+],
+),
+),
+);
+},
+),
+),
+],
+),
+);
+}
+}
+---
+
+### 3. Hubungkan ke `DashboardScreen`
+
+Di dalam `lib/screens/dashboard_screen.dart`, impor `info_aduan_screen.dart` lalu arahkan tombol kartu **Pengumuman RT** (`initialTab: 0`) dan **Lapor / Aduan** (`initialTab: 1`):
+
+```dart
+import 'info_aduan_screen.dart'; // Tambahkan di bagian atas dashboard_screen.dart
+
+// Pada kartu menu Pengumuman RT:
+onTap: () => Navigator.push(
+  context,
+  MaterialPageRoute(builder: (_) => InfoAduanScreen(isPengurus: isPengurus, initialTab: 0)),
+),
+
+// Pada kartu menu Lapor / Aduan:
+onTap: () => Navigator.push(
+  context,
+  MaterialPageRoute(builder: (_) => InfoAduanScreen(isPengurus: isPengurus, initialTab: 1)),
+),
+
+Langkah Pengembangan Selanjutnya
+Tinggal satu layar modul utama lagi agar seluruh fitur aplikasi mobile RT Anda lengkap:
+Halaman Keuangan & Iuran RT (Flutter): Membuat tampilan laporan kas RT transparan (total masuk, keluar, saldo akhir), daftar tagihan bulanan warga + upload bukti transfer, dan tombol konfirmasi lunas untuk bendahara/RT.
+
+Berikut adalah kode lengkap halaman Keuangan & Iuran RT (lib/screens/keuangan_screen.dart) untuk Flutter beserta tambahan endpoint daftar tagihan & catat pengeluaran kas pada KeuanganController.php di Laravel.
+Halaman ini memiliki 2 Tab:
+Tab Tagihan Iuran: Menampilkan tagihan bulanan milik KK warga (dilengkapi tombol unggah foto bukti transfer) atau seluruh daftar tagihan warga yang perlu diverifikasi lunas oleh Bendahara/Ketua RT.
+Tab Transparansi Kas RT: Menampilkan kartu ringkasan saldo kas real-time (Total Masuk, Total Keluar, Saldo Akhir), riwayat mutasi kas yang terbuka untuk semua warga, serta tombol catat transaksi kas masuk/keluar khusus pengurus.
+
+1. Pelengkap Endpoint Daftar Tagihan & Catat Kas (app/Http/Controllers/Api/KeuanganController.php)
+Tambahkan method daftarIuran dan catatKas ke dalam KeuanganController.php agar aplikasi mobile dapat memuat daftar tagihan sesuai role serta mencatat pengeluaran rutin RT (seperti bayar listrik pos ronda atau honor petugas kebersihan):
+php
+// Tambahkan method ini di dalam app/Http/Controllers/Api/KeuanganController.php
+
+public function daftarIuran(Request $request)
+{
+    $user = $request->user();
+    $query = IuranWarga::with('kartuKeluarga:id,no_kk,kepala_keluarga,blok_nomor')
+        ->orderByDesc('tahun')
+        ->orderByDesc('bulan');
+
+    // Warga hanya melihat tagihan KK miliknya; Pengurus/RT melihat semua tagihan KK
+    if ($user->role === 'warga') {
+        $query->where('kk_id', $user->kk_id);
+    }
+
+    return response()->json(['data' => $query->get()]);
+}
+
+public function catatKas(Request $request)
+{
+    $validated = $request->validate([
+        'jenis_transaksi'   => 'required|in:Masuk,Keluar',
+        'kategori'          => 'required|string|max:50',
+        'nominal'           => 'required|numeric|min:100',
+        'keterangan'        => 'required|string',
+        'tanggal_transaksi' => 'required|date',
+    ]);
+
+    $validated['dicatat_oleh'] = $request->user()->id;
+    $kas = KasRt::create($validated);
+
+    return response()->json([
+        'message' => 'Transaksi kas berhasil dicatat',
+        'data'    => $kas
+    ], 201);
+}
+Gunakan kode dengan hati-hati.
+Daftarkan kedua rute tersebut di routes/api.php (di dalam grup auth:sanctum):
+php
+Route::get('/iuran', [KeuanganController::class, 'daftarIuran']);
+Route::post('/kas', [KeuanganController::class, 'catatKas']);
+Gunakan kode dengan hati-hati.
+
+2. Kode Halaman Keuangan & Iuran RT (lib/screens/keuangan_screen.dart)
+(Opsional: Anda dapat menambahkan paket intl: ^0.19.0 di pubspec.yaml jika ingin format pemisah ribuan otomatis, atau langsung gunakan fungsi helper _formatRupiah bawaan yang sudah disertakan di dalam kode di bawah ini tanpa perlu instal paket tambahan).
+Simpan kode berikut di lib/screens/keuangan_screen.dart:
+dart
+import 'dart:io';
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import '../core/api_client.dart';
+
+class KeuanganScreen extends StatefulWidget {
+  final bool isPengurus;
+  const KeuanganScreen({super.key, required this.isPengurus});
+
+  @override
+  State<KeuanganScreen> createState() => _KeuanganScreenState();
+}
+
+class _KeuanganScreenState extends State<KeuanganScreen> with SingleTickerProviderStateMixin {
+  late TabController _tabController;
+
+  List<dynamic> _daftarIuran = [];
+  List<dynamic> _mutasiKas = [];
+  double _saldoAkhir = 0;
+  double _totalMasuk = 0;
+  double _totalKeluar = 0;
+  bool _isLoading = true;
+
+  final List<String> _namaBulan = [
+    '', 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+    'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(length: 2, vsync: this);
+    _tabController.addListener(() => setState(() {}));
+    _fetchDataKeuangan();
+  }
+
+  String _formatRupiah(dynamic angka) {
+    final nilai = double.tryParse(angka.toString())?.toInt() ?? 0;
+    final str = nilai.toString().replaceAllMapped(
+      RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'),
+      (Match m) => '${m[1]}.',
+    );
+    return 'Rp $str';
+  }
+
+  Future<void> _fetchDataKeuangan() async {
+    setState(() => _isLoading = true);
+    try {
+      final resIuran = await ApiClient.dio.get('/iuran');
+      final resKas = await ApiClient.dio.get('/kas');
+
+      setState(() {
+        _daftarIuran = resIuran.data['data'] ?? [];
+        _saldoAkhir = double.tryParse(resKas.data['saldo_akhir'].toString()) ?? 0;
+        _totalMasuk = double.tryParse(resKas.data['total_masuk'].toString()) ?? 0;
+        _totalKeluar = double.tryParse(resKas.data['total_keluar'].toString()) ?? 0;
+        _mutasiKas = resKas.data['mutasi'] ?? [];
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gagal memuat data keuangan & iuran')),
+      );
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  // =========================================================================
+  // 1. UNGGAH BUKTI TRANSFER IURAN (UNTUK WARGA)
+  // =========================================================================
+  Future<void> _uploadBuktiBayar(int iuranId) async {
+    final picker = ImagePicker();
+    final picked = await picker.pickImage(source: ImageSource.gallery, imageQuality: 75);
+    if (picked == null) return;
+
+    try {
+      final formData = FormData.fromMap({
+        'bukti_transfer': await MultipartFile.fromFile(
+          picked.path,
+          filename: picked.path.split('/').last,
+        ),
+      });
+
+      await ApiClient.dio.post('/iuran/$iuranId/bayar', data: formData);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Bukti transfer diunggah! Menunggu verifikasi Bendahara.')),
+      );
+      _fetchDataKeuangan();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gagal mengunggah bukti pembayaran')),
+      );
+    }
+  }
+
+  // =========================================================================
+  // 2. KONFIRMASI LUNAS IURAN (KHUSUS BENDAHARA / KETUA RT)
+  // =========================================================================
+  Future<void> _konfirmasiLunas(int iuranId, String namaKk) async {
+    final konfirmasi = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Konfirmasi Lunas'),
+        content: Text('Tandai iuran KK $namaKk sebagai LUNAS dan masukkan otomatis ke saldo Kas RT?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.green, foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Ya, Konfirmasi Lunas'),
+          ),
+        ],
+      ),
+    );
+
+    if (konfirmasi != true) return;
+
+    try {
+      await ApiClient.dio.put('/iuran/$iuranId/konfirmasi');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Iuran disetujui & otomatis tercatat di Kas Masuk RT!')),
+      );
+      _fetchDataKeuangan();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gagal memverifikasi pembayaran')),
+      );
+    }
+  }
+
+  // =========================================================================
+  // 3. LIHAT FOTO BUKTI TRANSFER WARGA (KHUSUS BENDAHARA / KETUA RT)
+  // =========================================================================
+  void _lihatBuktiTransfer(String path) {
+    final rootDomain = ApiClient.baseUrl.replaceAll('/api', '');
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AppBar(
+              title: const Text('Bukti Transfer Warga', style: TextStyle(fontSize: 16)),
+              automaticallyImplyLeading: false,
+              actions: [IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(ctx))],
+            ),
+            Image.network(
+              '$rootDomain/storage/$path',
+              fit: BoxFit.contain,
+              errorBuilder: (_, __, ___) => const Padding(
+                padding: EdgeInsets.all(20),
+                child: Text('Gambar bukti transfer tidak ditemukan'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // =========================================================================
+  // 4. FORM CATAT PENGELUARAN / PEMASUKAN KAS MANUAL (KHUSUS BENDAHARA/RT)
+  // =========================================================================
+  void _showFormCatatKas() {
+    String jenis = 'Keluar';
+    final kategoriCtrl = TextEditingController(text: 'Kebersihan & Keamanan');
+    final nominalCtrl = TextEditingController();
+    final keteranganCtrl = TextEditingController();
+    bool isSubmitting = false;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+            left: 20,
+            right: 20,
+            top: 20,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Catat Transaksi Kas RT', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String>(
+                value: jenis,
+                decoration: const InputDecoration(labelText: 'Jenis Transaksi', border: OutlineInputBorder()),
+                items: const [
+                  DropdownMenuItem(value: 'Keluar', child: Text('Kas Keluar (Pengeluaran)')),
+                  DropdownMenuItem(value: 'Masuk', child: Text('Kas Masuk (Sumbangan/Lainnya)')),
+                ],
+                onChanged: (val) => setModalState(() => jenis = val!),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: kategoriCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Kategori',
+                  hintText: 'Misal: Listrik Pos Ronda, Perbaikan Jalan, Sumbangan',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: nominalCtrl,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'Nominal (Rp)',
+                  prefixText: 'Rp ',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: keteranganCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Keterangan Detail',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                height: 46,
+                child: ElevatedButton(
+                  style: ElevatedButton.styleFrom(backgroundColor: Colors.teal.shade700, foregroundColor: Colors.white),
+                  onPressed: isSubmitting
+                      ? null
+                      : () async {
+                          if (nominalCtrl.text.isEmpty || keteranganCtrl.text.isEmpty) return;
+                          setModalState(() => isSubmitting = true);
+                          try {
+                            await ApiClient.dio.post('/kas', data: {
+                              'jenis_transaksi': jenis,
+                              'kategori': kategoriCtrl.text.trim(),
+                              'nominal': double.parse(nominalCtrl.text.trim()),
+                              'keterangan': keteranganCtrl.text.trim(),
+                              'tanggal_transaksi': DateTime.now().toIso8601String().split('T').first,
+                            });
+                            if (!mounted) return;
+                            Navigator.pop(ctx);
+                            _fetchDataKeuangan();
+                          } catch (e) {
+Gunakan kode dengan hati-hati.
+setModalState(() => isSubmitting = false);
+}
+},
+child: const Text('SIMPAN TRANSAKSI KAS', style: TextStyle(fontWeight: FontWeight.bold)),
+),
+),
+],
+),
+),
+),
+);
+}
+@override
+Widget build(BuildContext context) {
+return Scaffold(
+appBar: AppBar(
+title: const Text('Keuangan & Iuran RT'),
+backgroundColor: Colors.teal.shade700,
+foregroundColor: Colors.white,
+bottom: TabBar(
+controller: _tabController,
+indicatorColor: Colors.amber,
+labelColor: Colors.white,
+unselectedLabelColor: Colors.white70,
+tabs: const [
+Tab(icon: Icon(Icons.receipt_long), text: 'Tagihan Iuran'),
+Tab(icon: Icon(Icons.account_balance), text: 'Laporan Kas RT'),
+],
+),
+),
+floatingActionButton: (_tabController.index == 1 && widget.isPengurus)
+? FloatingActionButton.extended(
+backgroundColor: Colors.teal.shade700,
+foregroundColor: Colors.white,
+onPressed: _showFormCatatKas,
+icon: const Icon(Icons.add),
+label: const Text('Catat Kas'),
+)
+: null,
+body: _isLoading
+? const Center(child: CircularProgressIndicator())
+: TabBarView(
+controller: _tabController,
+children: [
+// =============================================================
+// TAB 1: DAFTAR TAGIHAN IURAN BULANAN
+// =============================================================
+RefreshIndicator(
+onRefresh: _fetchDataKeuangan,
+child: ListView.builder(
+padding: const EdgeInsets.all(16),
+itemCount: _daftarIuran.length,
+itemBuilder: (context, index) {
+final item = _daftarIuran[index];
+final status = item['status_bayar'];
+final kk = item['kartu_keluarga'];
+final periode = '${_namaBulan[item['bulan']]} ${item['tahun']}';
+return Card(
+margin: const EdgeInsets.only(bottom: 12),
+child: Padding(
+padding: const EdgeInsets.all(14),
+child: Column(
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+Row(
+mainAxisAlignment: MainAxisAlignment.spaceBetween,
+children: [
+Text(
+'Iuran $periode',
+style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+),
+_badgeIuran(status),
+],
+),
+if (widget.isPengurus && kk != null) ...[
+const SizedBox(height: 4),
+Text(
+'KK: ${kk['kepala_keluarga']} (${kk['blok_nomor'] ?? '-'})',
+style: const TextStyle(fontWeight: FontWeight.w600),
+),
+],
+const SizedBox(height: 6),
+Text(
+'Nominal: ${_formatRupiah(item['nominal'])}',
+style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.teal.shade800),
+),
+const SizedBox(height: 10),
+// Tombol Aksi Warga vs Pengurus
+Row(
+mainAxisAlignment: MainAxisAlignment.end,
+children: [
+if (item['bukti_transfer_url'] != null)
+TextButton.icon(
+onPressed: () => _lihatBuktiTransfer(item['bukti_transfer_url']),
+icon: const Icon(Icons.image, size: 18),
+label: const Text('Lihat Bukti'),
+),
+const SizedBox(width: 8),
+if (!widget.isPengurus && status != 'Lunas')
+ElevatedButton.icon(
+style: ElevatedButton.styleFrom(
+backgroundColor: Colors.teal.shade700,
+foregroundColor: Colors.white,
+),
+onPressed: () => _uploadBuktiBayar(item['id']),
+icon: const Icon(Icons.upload_file, size: 18),
+label: Text(status == 'Belum Bayar' ? 'Upload Bukti Bayar' : 'Ganti Bukti'),
+),
+if (widget.isPengurus && status != 'Lunas')
+ElevatedButton.icon(
+style: ElevatedButton.styleFrom(
+backgroundColor: Colors.green,
+foregroundColor: Colors.white,
+),
+onPressed: () => _konfirmasiLunas(
+item['id'],
+kk != null ? kk['kepala_keluarga'] : '',
+),
+icon: const Icon(Icons.check_circle, size: 18),
+label: const Text('Konfirmasi Lunas'),
+),
+],
+),
+],
+),
+),
+);
+},
+),
+),
+// =============================================================
+// TAB 2: TRANSPARANSI SALDO & MUTASI KAS RT
+// =============================================================
+RefreshIndicator(
+onRefresh: _fetchDataKeuangan,
+child: ListView(
+padding: const EdgeInsets.all(16),
+children: [
+// Kartu Ringkasan Saldo Kas RT
+Container(
+padding: const EdgeInsets.all(18),
+decoration: BoxDecoration(
+gradient: LinearGradient(colors: [Colors.green.shade800, Colors.teal.shade600]),
+borderRadius: BorderRadius.circular(16),
+),
+child: Column(
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+const Text('Saldo Kas RT Saat Ini', style: TextStyle(color: Colors.white70)),
+const SizedBox(height: 4),
+Text(
+_formatRupiah(_saldoAkhir),
+style: const TextStyle(color: Colors.white, fontSize: 26, fontWeight: FontWeight.bold),
+),
+const Divider(color: Colors.white24, height: 24),
+Row(
+mainAxisAlignment: MainAxisAlignment.spaceBetween,
+children: [
+Column(
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+const Text('Total Pemasukan', style: TextStyle(color: Colors.white70, fontSize: 12)),
+Text(
+_formatRupiah(_totalMasuk),
+style: const TextStyle(color: Colors.lightGreenAccent, fontWeight: FontWeight.bold),
+),
+],
+),
+Column(
+crossAxisAlignment: CrossAxisAlignment.end,
+children: [
+const Text('Total Pengeluaran', style: TextStyle(color: Colors.white70, fontSize: 12)),
+Text(
+_formatRupiah(_totalKeluar),
+style: const TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold),
+),
+],
+),
+],
+),
+],
+),
+),
+const SizedBox(height: 20),
+const Text('Riwayat Mutasi Kas Terbuka', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+const SizedBox(height: 10),
+// Daftar Mutasi Kas Masuk & Keluar
+..._mutasiKas.map((kas) {
+final isMasuk = kas['jenis_transaksi'] == 'Masuk';
+return Card(
+margin: const EdgeInsets.only(bottom: 8),
+child: ListTile(
+leading: CircleAvatar(
+backgroundColor: isMasuk ? Colors.green.shade100 : Colors.red.shade100,
+child: Icon(
+isMasuk ? Icons.arrow_downward : Icons.arrow_upward,
+color: isMasuk ? Colors.green.shade800 : Colors.red.shade800,
+),
+),
+title: Text(kas['kategori'], style: const TextStyle(fontWeight: FontWeight.bold)),
+subtitle: Text('${kas['keterangan']}\nTgl: ${kas['tanggal_transaksi']}'),
+isThreeLine: true,
+trailing: Text(
+'${isMasuk ? '+' : '-'} ${_formatRupiah(kas['nominal'])}',
+style: TextStyle(
+fontWeight: FontWeight.bold,
+color: isMasuk ? Colors.green.shade700 : Colors.red.shade700,
+),
+),
+),
+);
+}),
+],
+),
+),
+],
+),
+);
+}
+Widget _badgeIuran(String status) {
+Color bg = Colors.red.shade100;
+Color fg = Colors.red.shade900;
+if (status == 'Lunas') {
+bg = Colors.green.shade100;
+fg = Colors.green.shade900;
+} else if (status == 'Menunggu Verifikasi') {
+bg = Colors.orange.shade100;
+fg = Colors.orange.shade900;
+}
+return Container(
+padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(12)),
+child: Text(status, style: TextStyle(color: fg, fontSize: 11, fontWeight: FontWeight.bold)),
+);
+}
+}
+---
+
+### 3. Hubungkan ke `DashboardScreen`
+
+Di dalam `lib/screens/dashboard_screen.dart`, impor `keuangan_screen.dart` lalu sambungkan kartu menu **Kas & Iuran RT**:
+
+```dart
+import 'keuangan_screen.dart'; // Tambahkan di bagian atas dashboard_screen.dart
+
+// Pada kartu menu Kas & Iuran RT:
+onTap: () => Navigator.push(
+  context,
+  MaterialPageRoute(builder: (_) => KeuanganScreen(isPengurus: isPengurus)),
+),
+
+Seluruh Modul Backend & Mobile Sudah Lengkap
+Sekarang Anda telah memiliki paket kode lengkap yang saling terhubung:
+Database PostgreSQL & Seeder Awal (create_rt_tables & DatabaseSeeder.php).
+REST API Laravel + Auto-Generator Surat Pengantar PDF & QR Code (AuthController, WargaController, SuratController, KeuanganController, InfoAduanController, dan GenerateIuranBulanan).
+Aplikasi Mobile Flutter (LoginScreen, DashboardScreen, SuratScreen, DataWargaScreen, KeuanganScreen, dan InfoAduanScreen).
+Jika Anda membutuhkan bantuan lanjutan saat menjalankan atau men-deploy aplikasi ini, beri tahu saya:
+Panduan Deployment Server (VPS Ubuntu/Nginx): Langkah memasang Laravel + PostgreSQL di server online dan mengatur Cron Job scheduler tanggal 1.
+Build File APK Android: Langkah mengubah baseUrl Flutter ke domain server online dan mem-build file .apk siap bagikan ke warga RT.

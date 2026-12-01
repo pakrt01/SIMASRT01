@@ -1,0 +1,6 @@
+{
+  "name": "Warga RT 01",
+  "description": "Aplikasi manajemen warga, Kartu Keluarga, surat pengantar digital, kas & iuran RT, pengumuman, dan aduan warga untuk RT. 01 RW 02.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Warga RT 01</string>
+    <string name="rt_title_full">RT. 01 / RW. 02</string>
+    <string name="rt_ketua_name">Rudi Setiadi</string>
+    <string name="sign_in_headline">Portal Administrasi &amp; Pelayanan Warga</string>
+    <string name="sign_in_subtitle">Kelola data Kartu Keluarga, surat pengantar digital ber-QR, transparansi kas &amp; iuran, serta informasi lingkungan RT. 01 RW 02.</string>
+    <string name="sign_in_with_google">Masuk dengan Google</string>
+    <string name="sign_out">Keluar</string>
+    <string name="nav_beranda">Beranda</string>
+    <string name="nav_surat">Surat</string>
+    <string name="nav_keuangan">Keuangan</string>
+    <string name="nav_warga">Warga</string>
+    <string name="nav_info">Info &amp; Aduan</string>
+</resources>

@@ -1,0 +1,192 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil akun pengguna Warga, Pengurus, atau Ketua RT",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID" },
+        "displayName": { "type": "string", "description": "Nama lengkap pengguna" },
+        "email": { "type": "string", "description": "Email Google akun pengguna" },
+        "role": { "type": "string", "enum": ["warga", "pengurus", "ketua_rt"] },
+        "nik": { "type": "string", "description": "Nomor Induk Kependudukan (16 digit)" },
+        "noHp": { "type": "string", "description": "Nomor telepon/WhatsApp" },
+        "kkId": { "type": "string", "description": "ID dokumen Kartu Keluarga terkait" },
+        "rtCode": { "type": "string", "description": "Kode lingkungan RT01_RW02" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp saat dibuat" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp saat diperbarui" }
+      },
+      "required": ["userId", "displayName", "role", "rtCode", "createdAt", "updatedAt"]
+    },
+    "KartuKeluarga": {
+      "title": "KartuKeluarga",
+      "description": "Data Kartu Keluarga (KK) warga RT. 01 RW 02",
+      "type": "object",
+      "properties": {
+        "noKk": { "type": "string", "description": "Nomor KK 16 digit" },
+        "kepalaKeluarga": { "type": "string", "description": "Nama kepala keluarga" },
+        "alamatRumah": { "type": "string", "description": "Alamat tempat tinggal" },
+        "blokNomor": { "type": "string", "description": "Blok atau nomor rumah" },
+        "statusHunian": { "type": "string", "enum": ["Tetap", "Kontrak", "Kos"] },
+        "aktif": { "type": "boolean", "description": "Status kependudukan aktif" },
+        "ownerUid": { "type": "string", "description": "UID pembuat/penanggung jawab KK" },
+        "memberUids": { "type": "array", "description": "Daftar UID anggota KK yang berhak akses" },
+        "rtCode": { "type": "string", "description": "Kode lingkungan RT01_RW02" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["noKk", "kepalaKeluarga", "alamatRumah", "statusHunian", "aktif", "ownerUid", "memberUids", "rtCode", "createdAt", "updatedAt"]
+    },
+    "Warga": {
+      "title": "Warga",
+      "description": "Data individu anggota keluarga dalam Kartu Keluarga",
+      "type": "object",
+      "properties": {
+        "kkId": { "type": "string", "description": "Referensi ID dokumen Kartu Keluarga" },
+        "nik": { "type": "string", "description": "NIK 16 digit" },
+        "namaLengkap": { "type": "string" },
+        "jenisKelamin": { "type": "string", "enum": ["L", "P"] },
+        "tanggalLahir": { "type": "string", "description": "Tanggal lahir format YYYY-MM-DD" },
+        "hubunganKeluarga": { "type": "string" },
+        "noHp": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "rtCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["kkId", "nik", "namaLengkap", "jenisKelamin", "tanggalLahir", "hubunganKeluarga", "ownerUid", "memberUids", "rtCode", "createdAt", "updatedAt"]
+    },
+    "SuratPengantar": {
+      "title": "SuratPengantar",
+      "description": "Pengajuan surat pengantar RT online dengan validasi QR",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "kkId": { "type": "string" },
+        "namaPemohon": { "type": "string" },
+        "nikPemohon": { "type": "string" },
+        "noKkPemohon": { "type": "string" },
+        "alamatPemohon": { "type": "string" },
+        "jenisSurat": { "type": "string" },
+        "keperluan": { "type": "string" },
+        "nomorSurat": { "type": "string" },
+        "status": { "type": "string", "enum": ["Menunggu", "Disetujui", "Ditolak"] },
+        "catatanRt": { "type": "string" },
+        "lampiranBase64": { "type": "string" },
+        "rtCode": { "type": "string" },
+        "tanggalDisetujui": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "namaPemohon", "nikPemohon", "alamatPemohon", "jenisSurat", "keperluan", "status", "rtCode", "createdAt", "updatedAt"]
+    },
+    "KasRt": {
+      "title": "KasRt",
+      "description": "Transaksi pemasukan dan pengeluaran Kas RT terbuka",
+      "type": "object",
+      "properties": {
+        "jenisTransaksi": { "type": "string", "enum": ["Masuk", "Keluar"] },
+        "kategori": { "type": "string" },
+        "nominal": { "type": "integer" },
+        "keterangan": { "type": "string" },
+        "tanggalTransaksi": { "type": "string" },
+        "dicatatOlehUid": { "type": "string" },
+        "dicatatOlehNama": { "type": "string" },
+        "rtCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["jenisTransaksi", "kategori", "nominal", "keterangan", "tanggalTransaksi", "dicatatOlehUid", "dicatatOlehNama", "rtCode", "createdAt", "updatedAt"]
+    },
+    "IuranWarga": {
+      "title": "IuranWarga",
+      "description": "Tagihan iuran bulanan per Kartu Keluarga",
+      "type": "object",
+      "properties": {
+        "kkId": { "type": "string" },
+        "kepalaKeluarga": { "type": "string" },
+        "blokNomor": { "type": "string" },
+        "bulan": { "type": "integer" },
+        "tahun": { "type": "integer" },
+        "nominal": { "type": "integer" },
+        "statusBayar": { "type": "string", "enum": ["Belum Bayar", "Menunggu Verifikasi", "Lunas"] },
+        "buktiBayarBase64": { "type": "string" },
+        "kasId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "rtCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["kkId", "kepalaKeluarga", "bulan", "tahun", "nominal", "statusBayar", "memberUids", "rtCode", "createdAt", "updatedAt"]
+    },
+    "Pengumuman": {
+      "title": "Pengumuman",
+      "description": "Papan pengumuman resmi RT. 01 RW 02",
+      "type": "object",
+      "properties": {
+        "judul": { "type": "string" },
+        "isi": { "type": "string" },
+        "kategori": { "type": "string", "enum": ["Info Umum", "Kerja Bakti", "Rapat RT", "Darurat"] },
+        "dibuatOlehUid": { "type": "string" },
+        "dibuatOlehNama": { "type": "string" },
+        "rtCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["judul", "isi", "kategori", "dibuatOlehUid", "dibuatOlehNama", "rtCode", "createdAt", "updatedAt"]
+    },
+    "AduanWarga": {
+      "title": "AduanWarga",
+      "description": "Laporan dan keluhan lingkungan dari warga",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "namaPelapor": { "type": "string" },
+        "judul": { "type": "string" },
+        "deskripsi": { "type": "string" },
+        "fotoBuktiBase64": { "type": "string" },
+        "status": { "type": "string", "enum": ["Baru", "Diproses", "Selesai"] },
+        "tanggapanRt": { "type": "string" },
+        "rtCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "namaPelapor", "judul", "deskripsi", "status", "rtCode", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profil pengguna terautentikasi dan peran RT"
+    },
+    "/kartu_keluarga/{kkId}": {
+      "schema": { "$ref": "#/entities/KartuKeluarga" },
+      "description": "Data Kartu Keluarga RT. 01 RW 02"
+    },
+    "/warga/{wargaId}": {
+      "schema": { "$ref": "#/entities/Warga" },
+      "description": "Anggota keluarga yang terhubung ke Kartu Keluarga"
+    },
+    "/surat_pengantar/{suratId}": {
+      "schema": { "$ref": "#/entities/SuratPengantar" },
+      "description": "Pengajuan dan persetujuan surat pengantar digital"
+    },
+    "/kas_rt/{kasId}": {
+      "schema": { "$ref": "#/entities/KasRt" },
+      "description": "Buku kas masuk dan keluar RT yang transparan"
+    },
+    "/iuran_warga/{iuranId}": {
+      "schema": { "$ref": "#/entities/IuranWarga" },
+      "description": "Tagihan iuran bulanan per Kartu Keluarga"
+    },
+    "/pengumuman/{pengumumanId}": {
+      "schema": { "$ref": "#/entities/Pengumuman" },
+      "description": "Papan informasi dan pengumuman warga RT"
+    },
+    "/aduan_warga/{aduanId}": {
+      "schema": { "$ref": "#/entities/AduanWarga" },
+      "description": "Laporan aduan lingkungan warga"
+    }
+  }
+}
